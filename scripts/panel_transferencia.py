@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Orquestador del panel Fase 0 de transferencia, repetición, FLORES-200 y GGUF.
+"""Orquestador del panel de transferencia, repetición, FLORES y GGUF.
 
 Descarga los 11 checkpoints públicos fijados a sus revisiones exactas de Hugging Face
 (verificadas contra leaderboard/LEADERBOARD.md y los PR abiertos), ejecuta
@@ -7,14 +7,15 @@ diagnostico_transferencia.py sobre cada modelo, calcula comparaciones bootstrap
 pareadas frente a `baseline` y `glm4-moe-32e` (#97), y genera un resumen en JSON y Markdown.
 
 Por defecto solo procesa los modelos nativos de Hugging Face. Para incluir modelos
-con código propio (`auto_map` / `trust_remote_code`) hay que pasar explícitamente
---include-custom (y opcionalmente --docker-image para aislarlos con --network=none).
+con código propio (`auto_map` / `trust_remote_code`) hay que pasar --include-custom y,
+para evaluarlos, --codigo-revisado tras leer su código. Con --docker-image se aíslan
+con --network=none; sin ella, su código se ejecuta en el host.
 
 Uso:
-  python scripts/run_phase0_panel.py --repo RUTA_PARAMETRO_GOLFO --download-only
-  python scripts/run_phase0_panel.py --repo RUTA_PARAMETRO_GOLFO --native-only --dtype fp16
-  python scripts/run_phase0_panel.py --repo RUTA_PARAMETRO_GOLFO --include-custom \
-      --docker-image mi-imagen-eval:latest --flores-dir RUTA_FLORES
+  python scripts/panel_transferencia.py --repo RUTA_PARAMETRO_GOLFO --download-only
+  python scripts/panel_transferencia.py --repo RUTA_PARAMETRO_GOLFO --native-only --dtype fp32
+  python scripts/panel_transferencia.py --repo RUTA_PARAMETRO_GOLFO --include-custom \
+      --codigo-revisado --docker-image mi-imagen-eval:latest --flores-dir RUTA_FLORES
 """
 import argparse
 import json
@@ -29,7 +30,7 @@ if str(HERRAMIENTA.parent) not in sys.path:
 
 from diagnostico_transferencia import comparar_jsons  # noqa: E402
 
-PANEL_PHASE0 = [
+PANEL = [
     {
         "nombre": "baseline",
         "repo": "rubenfb23/parametro-golfo-baseline",
@@ -125,12 +126,12 @@ REFERENCIAS_BOOTSTRAP = ("baseline", "glm4-moe-32e")
 
 def seleccionar_modelos(include_custom=False, filtro=None):
     """Filtra el manifiesto del panel según tipo (native/custom) y nombres pedidos."""
-    modelos = list(PANEL_PHASE0)
+    modelos = list(PANEL)
     if not include_custom:
         modelos = [m for m in modelos if m["tipo"] == "native"]
     if filtro:
         pedidos = {x.strip() for x in filtro.split(",") if x.strip()}
-        desconocidos = pedidos - {m["nombre"] for m in PANEL_PHASE0}
+        desconocidos = pedidos - {m["nombre"] for m in PANEL}
         if desconocidos:
             raise ValueError(f"modelos desconocidos en --models: {sorted(desconocidos)}")
         modelos = [m for m in modelos if m["nombre"] in pedidos]
@@ -206,10 +207,12 @@ def construir_comando_eval(entry, modelo_dir, out_json, args):
             "--repo", "/repo",
             "--dtype", args.dtype,
             "--batch-size", str(args.batch_size),
-            "--codigo-revisado",
+            "--etiqueta", f"{entry['repo']}@{entry['revision']}",
             "--salida", f"/out/{Path(out_abs).name}",
             *flores_args,
         ])
+        if args.codigo_revisado:
+            cmd.append("--codigo-revisado")
         if args.device:
             cmd.extend(["--device", args.device])
         if args.limite_docs:
@@ -222,6 +225,7 @@ def construir_comando_eval(entry, modelo_dir, out_json, args):
         "--repo", str(args.repo),
         "--dtype", args.dtype,
         "--batch-size", str(args.batch_size),
+        "--etiqueta", f"{entry['repo']}@{entry['revision']}",
         "--salida", str(out_json),
     ]
     if args.device:
@@ -232,36 +236,36 @@ def construir_comando_eval(entry, modelo_dir, out_json, args):
         cmd.extend(["--flores-dir", str(args.flores_dir)])
     elif args.eval_flores:
         cmd.append("--eval-flores")
-    if es_custom:
+    if es_custom and args.codigo_revisado:
         cmd.append("--codigo-revisado")
     return cmd
 
 
 def _fmt(val, prec=4):
     if val is None:
-        return "—"
+        return "n/d"
     return f"{val:.{prec}f}"
 
 
 def _fmt_delta(inf):
     if not inf or inf.get("punto") is None or inf.get("ic95", [None])[0] is None:
-        return "—"
+        return "n/d"
     lo, hi = inf["ic95"]
     return f"{inf['punto']:+.4f} [{lo:+.4f}, {hi:+.4f}]"
 
 
 def generar_resumen_markdown(resultados, bootstraps):
-    """Genera un informe Markdown completo del panel Fase 0."""
-    meta_por_nombre = {m["nombre"]: m for m in PANEL_PHASE0}
+    """Genera un informe Markdown completo del panel de transferencia."""
+    meta_por_nombre = {m["nombre"]: m for m in PANEL}
     lineas = [
-        "# Resumen del panel Fase 0 (parametro-golfo)",
+        "# Resumen del panel de transferencia (parametro-golfo)",
         "",
         "Evaluación unificada con ventana estricta `max_seq_len=1000`, `prefix_token_id=1`, "
         "descomposición 2×2 por repetición de 3-gramas y auditoría GGUF/`llama.cpp`.",
         "",
-        "## 1. BPB global, por lengua, por fuente y FLORES-200",
+        "## 1. BPB global, por lengua, por fuente y FLORES",
         "",
-        "| Modelo | Tipo | Decl. | Medido | ES | CA | GL | EU | Boletines | Wiki | FLORES-200 |",
+        "| Modelo | Tipo | Decl. | Medido | ES | CA | GL | EU | Boletines | Wiki | FLORES |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
@@ -272,7 +276,7 @@ def generar_resumen_markdown(resultados, bootstraps):
         ps = ex.get("por_source", {})
         fl = data.get("flores", {})
         lineas.append(
-            f"| `{nombre}` | {meta.get('tipo', '—')} | {_fmt(meta.get('bpb_declarado'))} | "
+            f"| `{nombre}` | {meta.get('tipo', 'n/d')} | {_fmt(meta.get('bpb_declarado'))} | "
             f"{_fmt(ex.get('bpb_ponderado'))} | "
             f"{_fmt(pl.get('es', {}).get('bpb'))} | {_fmt(pl.get('ca', {}).get('bpb'))} | "
             f"{_fmt(pl.get('gl', {}).get('bpb'))} | {_fmt(pl.get('eu', {}).get('bpb'))} | "
@@ -280,6 +284,14 @@ def generar_resumen_markdown(resultados, bootstraps):
             f"{_fmt(ps.get('persus_v1', {}).get('bpb_ponderado'))} | "
             f"{_fmt(fl.get('bpb_ponderado'))} |"
         )
+
+    versiones = sorted({
+        d["flores"]["fuente"].get("version", "no declarada")
+        for d in resultados.values()
+        if d.get("flores", {}).get("fuente")
+    })
+    if versiones:
+        lineas.extend(["", f"Versión de FLORES: {', '.join(versiones)}."])
 
     lineas.extend([
         "",
@@ -292,7 +304,7 @@ def generar_resumen_markdown(resultados, bootstraps):
         m3 = data.get("examen", {}).get("matriz_2x2", {})
         c2 = m3.get("celdas_2x2", {})
         frac = m3.get("repeat_frac_bytes")
-        frac_str = f"{100 * frac:.2f}%" if frac is not None else "—"
+        frac_str = f"{100 * frac:.2f}%" if frac is not None else "n/d"
         lineas.append(
             f"| `{nombre}` | {frac_str} | "
             f"{_fmt(m3.get('repeat_3gram', {}).get('bpb_ponderado'))} | "
@@ -307,29 +319,40 @@ def generar_resumen_markdown(resultados, bootstraps):
         "",
         "## 3. Auditoría GGUF / `llama.cpp`",
         "",
-        "| Modelo | Arquitectura | Nativo HF | `llama.cpp` | Params | Fallback Q4_0 | BF16 (MiB) | GGUF est. (MiB) | bpw est. |",
+        "| Modelo | Arquitectura | Nativo HF | Arquitectura en `llama.cpp` | Params | Fallback Q4_0 | BF16 (MiB) | GGUF est. (MiB) | bpw est. |",
         "|---|---|---|---|---:|---:|---:|---:|---:|",
     ])
     for nombre, data in resultados.items():
         ga = data.get("gguf_audit", {})
-        arq = ",".join(ga.get("architectures") or []) or "—"
+        arq = ",".join(ga.get("architectures") or []) or "n/d"
         nativo = "sí" if ga.get("native_hf") else "no"
         reg = "sí" if ga.get("llama_cpp_registered") else "no"
-        fb = ga.get("tq2_0_fallback_pct")
-        fb_str = f"{fb:.2f}%" if fb is not None else "—"
-        par = f"{ga.get('total_params', 0):,}" if ga.get("total_params") else "—"
+        par = f"{ga.get('total_params', 0):,}" if ga.get("total_params") else "n/d"
+        if ga.get("llama_cpp_registered"):
+            fb = ga.get("tq2_0_fallback_pct")
+            fb_str = f"{fb:.2f}%" if fb is not None else "n/d"
+            gguf_mb = _fmt(ga.get("gguf_est_mb"), 2)
+            gguf_bpw = _fmt(ga.get("gguf_est_bpw"), 3)
+        else:
+            fb_str = gguf_mb = gguf_bpw = "n/a (sin conversor GGUF)"
         lineas.append(
             f"| `{nombre}` | `{arq}` | {nativo} | {reg} | {par} | {fb_str} | "
-            f"{_fmt(ga.get('bf16_mb'), 2)} | {_fmt(ga.get('gguf_est_mb'), 2)} | "
-            f"{_fmt(ga.get('gguf_est_bpw'), 3)} |"
+            f"{_fmt(ga.get('bf16_mb'), 2)} | {gguf_mb} | {gguf_bpw} |"
         )
 
+    lineas.extend([
+        "",
+        "La columna Arquitectura en `llama.cpp` sale según una lista fija de arquitecturas con "
+        "conversor; no se ha convertido ni cuantizado ningún modelo.",
+    ])
+
+    num = 4
     for ref_nombre, comps in bootstraps.items():
         if not comps:
             continue
         lineas.extend([
             "",
-            f"## 4. Bootstrap pareado frente a `{ref_nombre}` (Δ = ref − modelo; positivo = modelo mejor)",
+            f"## {num}. Bootstrap pareado frente a `{ref_nombre}` (Δ = ref − modelo; positivo = modelo mejor)",
             "",
             "| Modelo | Δ ponderado [IC95] | Δ boletines | Δ wiki | Δ rep3 | Δ nov3 | Δ FLORES |",
             "|---|---|---|---|---|---|---|",
@@ -344,6 +367,7 @@ def generar_resumen_markdown(resultados, bootstraps):
                 f"{_fmt_delta(m.get('novel_3gram'))} | "
                 f"{_fmt_delta(m.get('flores_ponderado'))} |"
             )
+        num += 1
 
     return "\n".join(lineas) + "\n"
 
@@ -370,16 +394,16 @@ def construir_resumen_y_bootstraps(resultados, out_dir, replicates=5000, seed=20
             )
 
     resumen_md = generar_resumen_markdown(resultados, bootstraps)
-    (out_dir / "resumen_phase0.md").write_text(resumen_md, encoding="utf-8")
+    (out_dir / "resumen_panel.md").write_text(resumen_md, encoding="utf-8")
 
     resumen_json = {
         "modelos_evaluados": list(resultados.keys()),
         "replicates": replicates,
         "seed": seed,
-        "panel": [m for m in PANEL_PHASE0 if m["nombre"] in resultados],
+        "panel": [m for m in PANEL if m["nombre"] in resultados],
         "bootstraps_refs": list(bootstraps.keys()),
     }
-    (out_dir / "resumen_phase0.json").write_text(
+    (out_dir / "resumen_panel.json").write_text(
         json.dumps(resumen_json, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     return resumen_md, bootstraps
@@ -391,19 +415,22 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--repo", required=True, help="raíz del repo parametro-golfo")
-    ap.add_argument("--cache-dir", default="cache_phase0", help="carpeta de caché de snapshots HF")
-    ap.add_argument("--out-dir", default="resultados_phase0", help="carpeta de salida JSON/Markdown")
+    ap.add_argument("--cache-dir", default="resultados/cache_panel", help="carpeta de caché de snapshots HF")
+    ap.add_argument("--out-dir", default="resultados/panel", help="carpeta de salida JSON/Markdown")
     ap.add_argument("--download-only", action="store_true", help="solo descargar pesos sin evaluar")
     ap.add_argument("--native-only", action="store_true", help="evaluar solo modelos nativos HF (por defecto)")
     ap.add_argument("--include-custom", action="store_true",
-                    help="incluir modelos con auto_map/trust_remote_code (pasa --codigo-revisado)")
+                    help="incluir modelos con auto_map/trust_remote_code")
+    ap.add_argument("--codigo-revisado", action="store_true",
+                    help="confirma que se ha leído el código de los modelos custom; sin --docker-image "
+                         "se ejecuta en el host")
     ap.add_argument("--models", default=None, help="subconjunto de nombres separado por comas")
-    ap.add_argument("--dtype", choices=["auto", "fp16", "fp32", "bf16"], default="fp16")
+    ap.add_argument("--dtype", choices=["auto", "fp16", "fp32", "bf16"], default="fp32")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--device", default=None, help="cuda o cpu (default: auto)")
     ap.add_argument("--limite-docs", type=int, default=None, help="limita docs por lengua (pruebas)")
-    ap.add_argument("--flores-dir", default=None, help="carpeta local con FLORES-200 devtest")
-    ap.add_argument("--eval-flores", action="store_true", help="descargar/evaluar FLORES-200 devtest")
+    ap.add_argument("--flores-dir", default=None, help="carpeta local con FLORES devtest")
+    ap.add_argument("--eval-flores", action="store_true", help="descargar/evaluar FLORES devtest")
     ap.add_argument("--docker-image", default=None,
                     help="imagen Docker opcional para aislar modelos custom con --network=none")
     ap.add_argument("--replicates", type=int, default=5000)
@@ -415,6 +442,18 @@ def main():
 
     include_custom = args.include_custom and not args.native_only
     modelos = seleccionar_modelos(include_custom=include_custom, filtro=args.models)
+
+    ejecuta_custom = (not args.download_only and not args.solo_resumen
+                      and any(m["tipo"] == "custom" for m in modelos))
+    if ejecuta_custom:
+        if not args.codigo_revisado:
+            ap.error("los modelos custom ejecutan código de terceros: léelo en la revisión fijada "
+                     "y repite con --codigo-revisado")
+        if not args.docker_image:
+            print("AVISO: sin --docker-image el código remoto de los modelos custom se ejecuta "
+                  "en el host, con acceso a la red y a tus ficheros.", file=sys.stderr, flush=True)
+        elif args.eval_flores and not args.flores_dir:
+            ap.error("en Docker (--network=none) FLORES no se puede descargar: pasa --flores-dir")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = Path(args.cache_dir)
@@ -452,7 +491,7 @@ def main():
         resultados, out_dir, replicates=args.replicates, seed=args.seed
     )
     print("\n" + resumen_md)
-    print(f"Resumen guardado en {out_dir / 'resumen_phase0.md'}")
+    print(f"Resumen guardado en {out_dir / 'resumen_panel.md'}")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Diagnóstico de transferencia, descomposición por repetición, FLORES-200 y GGUF.
+"""Diagnóstico de transferencia, descomposición por repetición, FLORES y GGUF.
 
 Reutiliza directamente el núcleo de ventaneo y bytes por token de contexto_core.py
 (lm-evaluation-harness 0.4.13) y ofrece cuatro módulos independientes:
@@ -9,7 +9,7 @@ Reutiliza directamente el núcleo de ventaneo y bytes por token de contexto_core
        {boletines_v0, persus_v1} × {repeat_3gram, novel_3gram}
      (además de repeat_2gram/novel_2gram y repeat_4gram/novel_4gram), guardando
      resúmenes por documento para bootstrap pareado exacto.
-  B. Evaluación externa fuera de dominio (OOD) sobre FLORES-200 devtest
+  B. Evaluación externa fuera de dominio (OOD) sobre FLORES devtest (FLORES+ o FLORES-200)
      (spa_Latn, cat_Latn, glg_Latn, eus_Latn) con el mismo tokenizador oficial y
      ventaneo fijo de 1.000 tokens.
   C. Auditoría automatizada de desplegabilidad GGUF / llama.cpp sin cargar los
@@ -30,6 +30,7 @@ Uso típico (desde la raíz de parametro-golfo):
       --audit-gguf ruta/al/checkpoint [--salida gguf.json]
 """
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -98,9 +99,17 @@ except ImportError:
             """BPB ponderado 0,4·ES + 0,2·CA + 0,2·GL + 0,2·EU."""
             return sum(PESOS[l] * bpb_por_lang[l] for l in LANGS)
 
+# Después del bloque anterior: con --repo, sys.path ya apunta a tools/ (también en Docker).
+from bootstrap_pareado import percentil  # noqa: E402
+
 
 N_GRAMAS = (2, 3, 4)
 SOURCE_SETS = ("boletines_v0", "persus_v1")
+# (dataset de HF, revisión fijada, nombre de la versión, columna de texto)
+FLORES_HF = (
+    ("openlanguagedata/flores_plus", "678db6d442be1fba659c835c24dffb50e079ce38", "FLORES+", "text"),
+    ("facebook/flores", "71abf77d8b7beb5cfef59898d6b24d92ab7654fc", "FLORES-200", "sentence"),
+)
 FLORES_LANG_MAP = {
     "es": "spa_Latn",
     "ca": "cat_Latn",
@@ -143,14 +152,6 @@ def _hay_cuda():
         return torch.cuda.is_available()
     except Exception:
         return False
-
-
-def _percentil(xs, p):
-    xs = sorted(xs)
-    k = (len(xs) - 1) * p
-    f = math.floor(k)
-    c = math.ceil(k)
-    return xs[f] if f == c else xs[f] + (xs[c] - xs[f]) * (k - f)
 
 
 def _resolver_max_len_modelo(config):
@@ -498,11 +499,12 @@ def evaluar_examen_2x2(
 
 # ---------------------------------------------------------------- Módulo B
 def _cargar_flores_desde_dir(flores_dir, limite_docs=None):
-    """Carga FLORES-200 devtest desde una carpeta local (sin red)."""
+    """Carga FLORES devtest desde una carpeta local (sin red). Guarda el sha256 de cada fichero."""
     base = Path(flores_dir)
     if not base.is_dir():
         raise FileNotFoundError(f"carpeta FLORES no encontrada: {flores_dir}")
     data = {}
+    hashes = {}
     for lang, code in FLORES_LANG_MAP.items():
         candidatos = [
             base / f"{lang}.jsonl",
@@ -518,6 +520,7 @@ def _cargar_flores_desde_dir(flores_dir, limite_docs=None):
             raise FileNotFoundError(
                 f"no se encontró archivo FLORES para {lang} ({code}) en {flores_dir}"
             )
+        hashes[archivo.name] = hashlib.sha256(archivo.read_bytes()).hexdigest()
         sentencias = []
         if archivo.suffix == ".jsonl":
             for idx, linea in enumerate(archivo.read_text(encoding="utf-8").splitlines()):
@@ -538,23 +541,22 @@ def _cargar_flores_desde_dir(flores_dir, limite_docs=None):
         if limite_docs:
             sentencias = sentencias[:limite_docs]
         data[lang] = sentencias
-    return data, {"origen": "local", "ruta": str(base)}
+    return data, {"origen": "local", "carpeta": base.resolve().name, "version": "no declarada", "sha256": hashes}
 
 
 def _descargar_flores_hf(cache_dir=None, limite_docs=None):
-    """Descarga FLORES-200 devtest desde Hugging Face (openlanguagedata/flores_plus o facebook/flores)."""
+    """Descarga FLORES devtest de Hugging Face: FLORES+ y, si falla, FLORES-200."""
     from datasets import load_dataset
 
     ultimo_error = None
-    data = {}
-    for repo_hf, fmt in (("openlanguagedata/flores_plus", "flores_plus"), ("facebook/flores", "fb_flores")):
+    for repo_hf, revision, version, columna in FLORES_HF:
         try:
             data = {}
             for lang, code in FLORES_LANG_MAP.items():
-                ds = load_dataset(repo_hf, code, split="devtest", cache_dir=cache_dir)
+                ds = load_dataset(repo_hf, code, split="devtest", revision=revision, cache_dir=cache_dir)
                 sentencias = []
                 for idx, row in enumerate(ds):
-                    txt = row.get("text") if fmt == "flores_plus" else row.get("sentence")
+                    txt = row.get(columna)
                     if txt is None:
                         txt = row.get("sentence") or row.get("text") or ""
                     sid = str(row.get("id", f"{code}_{idx}"))
@@ -562,11 +564,16 @@ def _descargar_flores_hf(cache_dir=None, limite_docs=None):
                 if limite_docs:
                     sentencias = sentencias[:limite_docs]
                 data[lang] = sentencias
-            return data, {"origen": "huggingface", "dataset": repo_hf, "split": "devtest"}
+            return data, {
+                "origen": "huggingface",
+                "dataset": repo_hf,
+                "revision": revision,
+                "version": version,
+                "split": "devtest",
+            }
         except Exception as exc:
             ultimo_error = exc
-            continue
-    raise RuntimeError(f"no se pudo descargar FLORES-200 desde HF: {ultimo_error}")
+    raise RuntimeError(f"no se pudo descargar FLORES desde HF: {ultimo_error}")
 
 
 def evaluar_flores(
@@ -581,7 +588,7 @@ def evaluar_flores(
     device="cpu",
     limite_docs=None,
 ):
-    """Evalúa FLORES-200 devtest con el tokenizador oficial y ventaneo fijo."""
+    """Evalúa FLORES devtest con el tokenizador oficial y ventaneo fijo."""
     import torch
 
     if flores_dir:
@@ -649,7 +656,7 @@ def evaluar_flores(
         }
         for sid in sorted(sent_acc):
             sentencias_out.append(sent_acc[sid])
-        print(f"  [FLORES-200] {lang}: {len(sent_acc)} sentencias, BPB={por_lengua[lang]['bpb']:.4f}", flush=True)
+        print(f"  [FLORES] {lang}: {len(sent_acc)} sentencias, BPB={por_lengua[lang]['bpb']:.4f}", flush=True)
 
     pond = (
         ponderado({l: por_lengua[l]["bpb"] for l in LANGS})
@@ -666,35 +673,21 @@ def evaluar_flores(
 
 # ---------------------------------------------------------------- Módulo C
 def _leer_shapes_safetensors(ruta):
-    """Lee nombres y shapes de un archivo .safetensors sin cargar tensores en RAM.
-
-    Usa safetensors.safe_open cuando está instalado; si no está disponible, lee
-    directamente la cabecera JSON de 8 bytes + UTF-8 definida por el formato.
-    """
-    try:
-        from safetensors import safe_open
-    except ImportError:
-        with open(ruta, "rb") as fh:
-            raw_len = fh.read(8)
-            if len(raw_len) != 8:
-                raise ValueError(f"{ruta}: cabecera safetensors truncada")
-            (header_len,) = struct.unpack("<Q", raw_len)
-            header_bytes = fh.read(header_len)
-            if len(header_bytes) != header_len:
-                raise ValueError(f"{ruta}: JSON de cabecera safetensors truncado")
-            header = json.loads(header_bytes.decode("utf-8"))
-        shapes = {}
-        for nombre, meta in header.items():
-            if nombre == "__metadata__":
-                continue
-            shapes[nombre] = tuple(int(d) for d in meta["shape"])
-        return shapes, "stdlib_header"
-
-    shapes = {}
-    with safe_open(str(ruta), framework="pt") as f:
-        for nombre in f.keys():
-            shapes[nombre] = tuple(int(d) for d in f.get_slice(nombre).get_shape())
-    return shapes, "safetensors.safe_open"
+    """Lee nombres y shapes de la cabecera (8 bytes de longitud + JSON) sin cargar tensores."""
+    with open(ruta, "rb") as fh:
+        raw_len = fh.read(8)
+        if len(raw_len) != 8:
+            raise ValueError(f"{ruta}: cabecera safetensors truncada")
+        (header_len,) = struct.unpack("<Q", raw_len)
+        header_bytes = fh.read(header_len)
+        if len(header_bytes) != header_len:
+            raise ValueError(f"{ruta}: JSON de cabecera safetensors truncado")
+        header = json.loads(header_bytes.decode("utf-8"))
+    return {
+        nombre: tuple(int(d) for d in meta["shape"])
+        for nombre, meta in header.items()
+        if nombre != "__metadata__"
+    }
 
 
 def _clasificar_tensor_gguf(nombre, shape):
@@ -715,8 +708,20 @@ def _clasificar_tensor_gguf(nombre, shape):
     return "linear_expert"
 
 
+_CLAVES_SOLO_CON_CONVERSOR = (
+    "embedding_params", "router_params", "norm_bias_1d_params", "fp32_params",
+    "tq2_0_eligible_params", "tq2_0_fallback_q4_0_params", "tq2_0_fallback_pct",
+    "n_offending_tensors", "offending_shapes_summary", "offending_tensors",
+    "gguf_est_bytes", "gguf_est_mb", "gguf_est_bpw", "gguf_ratio_vs_bf16",
+)
+
+
 def audit_gguf_deployability(modelo_dir):
-    """Audita desplegabilidad nativa en llama.cpp y compatibilidad TQ2_0 (ne[0] % 256 == 0)."""
+    """Audita desplegabilidad nativa en llama.cpp y compatibilidad TQ2_0 (ne[0] % 256 == 0).
+
+    Si la arquitectura no está en LLAMA_CPP_ARCHITECTURES no hay conversor que defina
+    el papel ni la disposición de sus tensores, así que las cifras GGUF son None.
+    """
     carpeta = Path(modelo_dir)
     cfg = _leer_config_json(carpeta)
     architectures = list(cfg.get("architectures") or [])
@@ -731,12 +736,9 @@ def audit_gguf_deployability(modelo_dir):
         raise FileNotFoundError(f"no hay archivos .safetensors en {carpeta}")
 
     tensores = {}
-    lectores = set()
     duplicados = []
     for st in st_files:
-        shapes, lector = _leer_shapes_safetensors(st)
-        lectores.add(lector)
-        for nombre, shape in shapes.items():
+        for nombre, shape in _leer_shapes_safetensors(st).items():
             if nombre in tensores:
                 duplicados.append(nombre)
                 continue
@@ -807,14 +809,13 @@ def audit_gguf_deployability(modelo_dir):
         for (sh, modv) in sorted(offending_shapes_counter)
     ]
 
-    return {
+    audit = {
         "architectures": architectures,
         "model_type": model_type,
         "native_hf": native_hf,
         "has_auto_map": has_auto_map,
         "llama_cpp_registered": llama_cpp_registered,
         "safetensors_files": [p.name for p in st_files],
-        "safetensors_reader": "+".join(sorted(lectores)),
         "duplicate_tensors": duplicados,
         "total_params": total_params,
         "embedding_params": emb_params,
@@ -840,6 +841,10 @@ def audit_gguf_deployability(modelo_dir):
             "fp32": BPW_FP32,
         },
     }
+    if not llama_cpp_registered:
+        for clave in _CLAVES_SOLO_CON_CONVERSOR:
+            audit[clave] = None
+    return audit
 
 
 # ---------------------------------------------------------------- Módulo D
@@ -867,7 +872,7 @@ def _resumen_muestra(xs, punto_delta, bpb_a, bpb_b):
             "punto": punto_delta,
             "media": None,
             "ic95": [None, None],
-            "p_delta_positivo": None,
+            "frac_replicas_delta_positivo": None,
         }
     return {
         "n": len(xs),
@@ -875,8 +880,8 @@ def _resumen_muestra(xs, punto_delta, bpb_a, bpb_b):
         "bpb_b": bpb_b,
         "punto": punto_delta,
         "media": sum(xs) / len(xs),
-        "ic95": [_percentil(xs, 0.025), _percentil(xs, 0.975)],
-        "p_delta_positivo": sum(1 for x in xs if x > 0) / len(xs),
+        "ic95": [percentil(xs, 0.025), percentil(xs, 0.975)],
+        "frac_replicas_delta_positivo": sum(1 for x in xs if x > 0) / len(xs),
     }
 
 
@@ -1019,7 +1024,7 @@ def comparar_jsons(data_a, data_b, replicates=5000, seed=20261228):
         "metricas": metricas_out,
     }
 
-    # Bootstrap pareado para FLORES-200 si está presente en ambos JSON
+    # Bootstrap pareado para FLORES si está presente en ambos JSON
     fl_a_list = _extraer_flores(data_a)
     fl_b_list = _extraer_flores(data_b)
     if fl_a_list is not None and fl_b_list is not None:
@@ -1103,8 +1108,10 @@ def _imprimir_audit_gguf(audit):
     print("\n== Auditoría GGUF / llama.cpp ==")
     print(f"  arquitecturas: {audit['architectures']} (model_type={audit['model_type']})")
     print(f"  native_hf={audit['native_hf']} | llama_cpp_registered={audit['llama_cpp_registered']}")
-    print(f"  lector safetensors: {audit['safetensors_reader']}")
     print(f"  parámetros totales: {audit['total_params']:,}")
+    if not audit["llama_cpp_registered"]:
+        print(f"  BF16: {audit['bf16_mb']:.2f} MiB | fallback y GGUF est.: n/a (sin conversor GGUF)")
+        return
     print(
         f"  TQ2_0 elegibles: {audit['tq2_0_eligible_params']:,} | "
         f"fallback Q4_0: {audit['tq2_0_fallback_q4_0_params']:,} "
@@ -1119,13 +1126,13 @@ def _imprimir_audit_gguf(audit):
 def _imprimir_comparacion(comp):
     print(f"\n== Bootstrap pareado ({comp['replicates']} réplicas, seed={comp['seed']}) ==")
     print(comp["delta_def"])
-    print(f"{'métrica':26} {'BPB_A':>8} {'BPB_B':>8} {'delta':>9} {'IC95':>21} {'P(d>0)':>8}")
+    print(f"{'métrica':26} {'BPB_A':>8} {'BPB_B':>8} {'delta':>9} {'IC95':>21} {'frac d>0':>8}")
     for nombre, inf in comp["metricas"].items():
         if inf["punto"] is None or inf["ic95"][0] is None:
             continue
         print(
             f"{nombre:26} {inf['bpb_a']:8.4f} {inf['bpb_b']:8.4f} {inf['punto']:+9.4f} "
-            f"[{inf['ic95'][0]:+8.4f}, {inf['ic95'][1]:+8.4f}] {inf['p_delta_positivo']:8.3f}"
+            f"[{inf['ic95'][0]:+8.4f}, {inf['ic95'][1]:+8.4f}] {inf['frac_replicas_delta_positivo']:8.3f}"
         )
 
 
@@ -1137,6 +1144,8 @@ def main():
     )
     ap.add_argument("--modelo", default=None, help="carpeta local del checkpoint HF")
     ap.add_argument("--repo", default=None, help="raíz del repo parametro-golfo")
+    ap.add_argument("--etiqueta", default=None,
+                    help="nombre del modelo en el JSON, p. ej. repo@revision (default: nombre de la carpeta)")
     ap.add_argument("--max-len", type=int, default=CTX, help=f"ventana fija de evaluación (default: {CTX})")
     ap.add_argument("--prefix-token-id", type=int, default=PREFIX_TOKEN_ID)
     ap.add_argument("--dtype", choices=["auto", "fp16", "fp32", "bf16"], default="auto")
@@ -1145,9 +1154,9 @@ def main():
     ap.add_argument("--limite-docs", type=int, default=None, help="limita docs/sentencias por lengua (pruebas)")
     ap.add_argument("--codigo-revisado", action="store_true",
                     help="autoriza ejecutar código propio (auto_map) tras revisión manual")
-    ap.add_argument("--eval-flores", action="store_true", help="evalúa FLORES-200 devtest")
-    ap.add_argument("--flores-dir", default=None, help="carpeta local con FLORES-200 devtest (sin red)")
-    ap.add_argument("--flores-cache", default=None, help="cache_dir opcional para descarga HF de FLORES-200")
+    ap.add_argument("--eval-flores", action="store_true", help="evalúa FLORES devtest")
+    ap.add_argument("--flores-dir", default=None, help="carpeta local con FLORES devtest (sin red)")
+    ap.add_argument("--flores-cache", default=None, help="cache_dir opcional para descarga HF de FLORES")
     ap.add_argument("--audit-gguf", default=None,
                     help="audita GGUF/llama.cpp sobre una carpeta de checkpoint sin evaluar BPB")
     ap.add_argument("--comparar-json", nargs=2, metavar=("A_JSON", "B_JSON"), default=None,
@@ -1243,7 +1252,7 @@ def main():
     _imprimir_resumen_examen(examen)
 
     salida = {
-        "modelo": str(args.modelo),
+        "modelo": args.etiqueta or Path(args.modelo).resolve().name,
         "version_examen": frozen.get("version"),
         "max_seq_len": args.max_len,
         "model_max_len": model_max_len,
@@ -1270,7 +1279,7 @@ def main():
         )
         salida["flores"] = flores
         if flores["bpb_ponderado"] is not None:
-            print(f"FLORES-200 BPB ponderado: {flores['bpb_ponderado']:.4f}")
+            print(f"FLORES ({flores['fuente']['version']}) BPB ponderado: {flores['bpb_ponderado']:.4f}")
 
     if args.salida:
         out_path = Path(args.salida)

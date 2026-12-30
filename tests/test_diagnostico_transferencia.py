@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pruebas unitarias de diagnostico_transferencia.py y run_phase0_panel.py.
+"""Pruebas unitarias de diagnostico_transferencia.py y panel_transferencia.py.
 
 Cubre:
   1. Clasificador de repetición 2/3/4-grama (bordes, solapes, multiventana,
@@ -10,8 +10,8 @@ Cubre:
   3. Rechazo de seguridad ante auto_map sin --codigo-revisado (unidad y CLI)
      y rechazo de referencias externas '--'.
   4. Bootstrap pareado estratificado (--comparar-json): determinismo, aritmética
-     exacta de deltas, señal plantada en una celda 2×2 y FLORES-200.
-  5. Integridad del manifiesto de 9 checkpoints y renderizado del resumen Fase 0.
+     exacta de deltas, señal plantada en una celda 2×2 y FLORES.
+  5. Integridad del manifiesto de 11 checkpoints y renderizado del resumen del panel.
 
 Ejecución:
   python3 -m unittest discover -s tests -p "test_diagnostico_transferencia.py" -v
@@ -46,10 +46,11 @@ from diagnostico_transferencia import (  # noqa: E402
     construir_resumen_examen,
     verificar_seguridad_modelo,
 )
-from run_phase0_panel import (  # noqa: E402
-    PANEL_PHASE0,
+from panel_transferencia import (  # noqa: E402
+    PANEL,
     construir_comando_eval,
     construir_resumen_y_bootstraps,
+    generar_resumen_markdown,
     resolver_dir_checkpoint,
     seleccionar_modelos,
 )
@@ -174,13 +175,13 @@ class TestClasificadorRepeticion(unittest.TestCase):
         inp = [1, 10, 20, 30, 10, 20, 30]
         cont = [10, 20, 30, 10, 20, 30, 40]
         res = clasificar_repeticiones_ventana(inp, cont, start=0, c=1, ns=(2, 3, 4))
-        # j=0 (pos=0, tid=10): ctx=[1] -> nunca repeat
-        # j=1 (pos=1, tid=20): ctx=[1,10] -> 2g (10,20) nuevo
-        # j=2 (pos=2, tid=30): ctx=[1,10,20] -> 2g (20,30), 3g (10,20,30) nuevos
-        # j=3 (pos=3, tid=10): ctx=[1,10,20,30] -> 2g (30,10), 3g (20,30,10), 4g (10,20,30,10) nuevos
-        # j=4 (pos=4, tid=20): ctx=[1,10,20,30,10] -> 2g (10,20) REPEAT! 3g (30,10,20) nuevo
-        # j=5 (pos=5, tid=30): ctx=[1,10,20,30,10,20] -> 2g (20,30) REPEAT! 3g (10,20,30) REPEAT! 4g (30,10,20,30) nuevo
-        # j=6 (pos=6, tid=40): ctx=[1,10,20,30,10,20,30] -> todos nuevos
+        # j=0 (pos=0, tid=10): ctx=[1]: nunca repeat
+        # j=1 (pos=1, tid=20): ctx=[1,10]: 2g (10,20) nuevo
+        # j=2 (pos=2, tid=30): ctx=[1,10,20]: 2g (20,30), 3g (10,20,30) nuevos
+        # j=3 (pos=3, tid=10): ctx=[1,10,20,30]: 2g (30,10), 3g (20,30,10), 4g (10,20,30,10) nuevos
+        # j=4 (pos=4, tid=20): ctx=[1,10,20,30,10]: 2g (10,20) REPEAT! 3g (30,10,20) nuevo
+        # j=5 (pos=5, tid=30): ctx=[1,10,20,30,10,20]: 2g (20,30) REPEAT! 3g (10,20,30) REPEAT! 4g (30,10,20,30) nuevo
+        # j=6 (pos=6, tid=40): ctx=[1,10,20,30,10,20,30]: todos nuevos
         self.assertEqual(res[2], [False, False, False, False, True, True, False])
         self.assertEqual(res[3], [False, False, False, False, False, True, False])
         self.assertEqual(res[4], [False, False, False, False, False, False, False])
@@ -190,11 +191,11 @@ class TestClasificadorRepeticion(unittest.TestCase):
         inp = [1, 7, 7, 7, 7]
         cont = [7, 7, 7, 7, 7]
         res = clasificar_repeticiones_ventana(inp, cont, start=0, c=1, ns=(2, 3, 4))
-        # j=0 pos=0: [1] -> F,F,F
-        # j=1 pos=1: [1,7] -> (7,7) no en {(1,7)} -> F,F,F
-        # j=2 pos=2: [1,7,7] -> 2g (7,7) en {(1,7),(7,7)} -> T; 3g (7,7,7) no en {(1,7,7)} -> F; 4g -> F
-        # j=3 pos=3: [1,7,7,7] -> 2g T; 3g (7,7,7) en {(1,7,7),(7,7,7)} -> T; 4g (7,7,7,7) no en {(1,7,7,7)} -> F
-        # j=4 pos=4: [1,7,7,7,7] -> 2g T; 3g T; 4g (7,7,7,7) en {(1,7,7,7),(7,7,7,7)} -> T
+        # j=0 pos=0: [1]: F,F,F
+        # j=1 pos=1: [1,7]: (7,7) no en {(1,7)}: F,F,F
+        # j=2 pos=2: [1,7,7]: 2g (7,7) en {(1,7),(7,7)}: T; 3g (7,7,7) no en {(1,7,7)}: F; 4g: F
+        # j=3 pos=3: [1,7,7,7]: 2g T; 3g (7,7,7) en {(1,7,7),(7,7,7)}: T; 4g (7,7,7,7) no en {(1,7,7,7)}: F
+        # j=4 pos=4: [1,7,7,7,7]: 2g T; 3g T; 4g (7,7,7,7) en {(1,7,7,7),(7,7,7,7)}: T
         self.assertEqual(res[2], [False, False, True, True, True])
         self.assertEqual(res[3], [False, False, False, True, True])
         self.assertEqual(res[4], [False, False, False, False, True])
@@ -204,8 +205,8 @@ class TestClasificadorRepeticion(unittest.TestCase):
         inp = [5, 6, 7, 8, 5, 6]
         cont = [6, 7]
         r = clasificar_repeticiones_ventana(inp, cont, start=0, c=5, ns=(2, 3, 4))
-        # j=0 (pos=4, tid=6): ctx=[5,6,7,8,5] -> 2g (5,6) REPEAT; 3g (8,5,6) nuevo
-        # j=1 (pos=5, tid=7): ctx=[5,6,7,8,5,6] -> 2g (6,7) REPEAT; 3g (5,6,7) REPEAT; 4g (8,5,6,7) nuevo
+        # j=0 (pos=4, tid=6): ctx=[5,6,7,8,5]: 2g (5,6) REPEAT; 3g (8,5,6) nuevo
+        # j=1 (pos=5, tid=7): ctx=[5,6,7,8,5,6]: 2g (6,7) REPEAT; 3g (5,6,7) REPEAT; 4g (8,5,6,7) nuevo
         self.assertEqual(r[2], [True, True])
         self.assertEqual(r[3], [False, True])
         self.assertEqual(r[4], [False, False])
@@ -216,7 +217,7 @@ class TestClasificadorRepeticion(unittest.TestCase):
         inp_t = [20, 30, 99, 10, 20]
         cont_t = [30]
         rt = clasificar_repeticiones_ventana(inp_t, cont_t, start=1, c=6, ns=(2, 3, 4))
-        # ctx=[20, 30, 99, 10, 20], tid=30 -> 2g (20,30) REPEAT; 3g (10,20,30) NO (el primer 10 quedó fuera)
+        # ctx=[20, 30, 99, 10, 20], tid=30: 2g (20,30) REPEAT; 3g (10,20,30) NO (el primer 10 quedó fuera)
         self.assertEqual(rt[2], [True])
         self.assertEqual(rt[3], [False])
         self.assertEqual(rt[4], [False])
@@ -295,7 +296,7 @@ class TestAuditoriaGGUF(unittest.TestCase):
             "model.embed_tokens.weight": (16384, 512),
             "model.layers.0.input_layernorm.weight": (512,),
             "model.layers.0.self_attn.q_proj.weight": (512, 512),
-            "model.layers.0.mlp.gate.weight": (32, 512),  # router: excluido -> FP32
+            "model.layers.0.mlp.gate.weight": (32, 512),  # router: excluido: FP32
             "model.layers.0.mlp.gate.e_score_correction_bias": (32,),
             "model.layers.0.mlp.experts.0.gate_proj.weight": (256, 512),
             "model.layers.0.mlp.experts.0.up_proj.weight": (256, 512),
@@ -324,14 +325,14 @@ class TestAuditoriaGGUF(unittest.TestCase):
         shapes = {
             "model.embed_tokens.weight": (16384, 640),
             "model.layers.0.input_layernorm.weight": (640,),
-            "model.layers.0.self_attn.q_proj.weight": (640, 640),     # ne0=640 -> fallback
-            "model.layers.0.self_attn.k_proj.weight": (320, 640),     # ne0=640 -> fallback
-            "model.layers.0.self_attn.v_proj.weight": (320, 640),     # ne0=640 -> fallback
-            "model.layers.0.self_attn.o_proj.weight": (640, 640),     # ne0=640 -> fallback
-            "model.layers.0.mlp.gate_proj.weight": (1536, 640),       # ne0=640 -> fallback
-            "model.layers.0.mlp.up_proj.weight": (1536, 640),         # ne0=640 -> fallback
-            "model.layers.0.mlp.down_proj.weight": (640, 1536),       # ne0=1536 -> TQ2_0 OK!
-            "model.layers.0.self_attn.q_norm.weight": (64,),          # norm -> FP32
+            "model.layers.0.self_attn.q_proj.weight": (640, 640),     # ne0=640: fallback
+            "model.layers.0.self_attn.k_proj.weight": (320, 640),     # ne0=640: fallback
+            "model.layers.0.self_attn.v_proj.weight": (320, 640),     # ne0=640: fallback
+            "model.layers.0.self_attn.o_proj.weight": (640, 640),     # ne0=640: fallback
+            "model.layers.0.mlp.gate_proj.weight": (1536, 640),       # ne0=640: fallback
+            "model.layers.0.mlp.up_proj.weight": (1536, 640),         # ne0=640: fallback
+            "model.layers.0.mlp.down_proj.weight": (640, 1536),       # ne0=1536: TQ2_0 OK!
+            "model.layers.0.self_attn.q_norm.weight": (64,),          # norm: FP32
         }
         # Dividido en dos shards para probar también lectura multishard
         part1 = dict(list(shapes.items())[:5])
@@ -372,6 +373,25 @@ class TestAuditoriaGGUF(unittest.TestCase):
         self.assertFalse(audit["native_hf"])
         self.assertTrue(audit["has_auto_map"])
         self.assertFalse(audit["llama_cpp_registered"])
+
+    def test_sin_conversor_no_da_cifras_gguf(self):
+        d = self.base / "sin_conversor"
+        d.mkdir()
+        (d / "config.json").write_text(json.dumps({
+            "architectures": ["Gen27ForCausalLM"],
+            "auto_map": {"AutoModelForCausalLM": "modeling.Gen27ForCausalLM"},
+        }), encoding="utf-8")
+        _escribir_safetensors_sintetico(d / "model.safetensors", {
+            "tok.weight": (16384, 640),
+            "head.weight": (16384, 640),  # salida sin atar
+        })
+        audit = audit_gguf_deployability(d)
+        for clave in ("tq2_0_fallback_pct", "tq2_0_fallback_q4_0_params",
+                      "gguf_est_mb", "gguf_est_bpw", "offending_tensors"):
+            self.assertIsNone(audit[clave], clave)
+        self.assertEqual(audit["total_params"], 2 * 16384 * 640)
+        md = generar_resumen_markdown({"lorca": {"gguf_audit": audit}}, {})
+        self.assertIn("n/a (sin conversor GGUF) | 40.00 | n/a (sin conversor GGUF)", md)
 
 
 class TestSeguridadAutoMap(unittest.TestCase):
@@ -475,17 +495,17 @@ class TestBootstrapPareadoYResumen(unittest.TestCase):
         c1 = comparar_jsons(self.data_a, self.data_b, replicates=1000, seed=20261228)
         c2 = comparar_jsons(self.data_a, self.data_b, replicates=1000, seed=20261228)
         self.assertEqual(c1, c2)
-        # wiki/novel_3gram: mejora de ~0.10 => delta A - B > 0 con IC95 excluyendo 0
+        # wiki/novel_3gram: mejora de ~0.10: delta A - B > 0 con IC95 excluyendo 0
         wn = c1["metricas"]["wiki/novel_3gram"]
         self.assertAlmostEqual(wn["punto"], 0.10, delta=0.01)
         self.assertGreater(wn["ic95"][0], 0.0)
-        self.assertEqual(wn["p_delta_positivo"], 1.0)
-        # boletines/repeat_3gram: idéntico en A y B => delta == 0 exacto
+        self.assertEqual(wn["frac_replicas_delta_positivo"], 1.0)
+        # boletines/repeat_3gram: idéntico en A y B: delta == 0 exacto
         br = c1["metricas"]["boletines/repeat_3gram"]
         self.assertAlmostEqual(br["punto"], 0.0, places=12)
         self.assertAlmostEqual(br["ic95"][0], 0.0, places=12)
         self.assertAlmostEqual(br["ic95"][1], 0.0, places=12)
-        # FLORES-200: delta ~ +0.05 exacto
+        # FLORES: delta ~ +0.05 exacto
         fl = c1["metricas"]["flores_ponderado"]
         self.assertAlmostEqual(fl["punto"], 0.05, delta=0.01)
         self.assertGreater(fl["ic95"][0], 0.0)
@@ -509,11 +529,11 @@ class TestBootstrapPareadoYResumen(unittest.TestCase):
         self.assertIn("flores_ponderado", res["metricas"])
         self.assertIn("wiki/novel_3gram", res["metricas"])
 
-    def test_manifest_y_resumen_phase0(self):
-        self.assertEqual(len(PANEL_PHASE0), 11)
-        nombres = [m["nombre"] for m in PANEL_PHASE0]
+    def test_manifest_y_resumen_panel(self):
+        self.assertEqual(len(PANEL), 11)
+        nombres = [m["nombre"] for m in PANEL]
         self.assertEqual(len(set(nombres)), 11)
-        for m in PANEL_PHASE0:
+        for m in PANEL:
             self.assertEqual(len(m["revision"]), 40, m["nombre"])
             int(m["revision"], 16)  # hexadecimal válido
         self.assertEqual(len(seleccionar_modelos(include_custom=False)), 4)
@@ -529,25 +549,30 @@ class TestBootstrapPareadoYResumen(unittest.TestCase):
         # construir_comando_eval para custom con Docker --network=none
         class _Args:
             repo = str(RAIZ)
-            dtype = "fp16"
+            dtype = "fp32"
             batch_size = 16
             device = None
             limite_docs = None
             flores_dir = None
             eval_flores = False
             docker_image = "eval:test"
+            codigo_revisado = False
 
-        custom_entry = [m for m in PANEL_PHASE0 if m["tipo"] == "custom"][0]
+        custom_entry = [m for m in PANEL if m["tipo"] == "custom"][0]
         cmd_docker = construir_comando_eval(custom_entry, snap, self.base / "c.json", _Args())
         self.assertIn("docker", cmd_docker[0])
         self.assertIn("--network=none", cmd_docker)
-        self.assertIn("--codigo-revisado", cmd_docker)
+        self.assertNotIn("--codigo-revisado", cmd_docker)
+        revisado = _Args()
+        revisado.codigo_revisado = True
+        self.assertIn("--codigo-revisado",
+                      construir_comando_eval(custom_entry, snap, self.base / "c.json", revisado))
 
-        native_entry = PANEL_PHASE0[0]
+        native_entry = PANEL[0]
         cmd_native = construir_comando_eval(native_entry, snap, self.base / "n.json", _Args())
         self.assertNotIn("--codigo-revisado", cmd_native)
 
-        # resumen_phase0.md y bootstraps
+        # resumen_panel.md y bootstraps
         out_dir = self.base / "resumen"
         md, boots = construir_resumen_y_bootstraps(
             {"baseline": self.data_a, "glm4-moe-32e": self.data_b},
@@ -557,9 +582,20 @@ class TestBootstrapPareadoYResumen(unittest.TestCase):
         self.assertIn("glm4-moe-32e", boots)
         self.assertTrue((out_dir / "bootstrap_vs_baseline.json").is_file())
         self.assertTrue((out_dir / "bootstrap_vs_glm4-moe-32e.json").is_file())
-        self.assertTrue((out_dir / "resumen_phase0.md").is_file())
+        self.assertTrue((out_dir / "resumen_panel.md").is_file())
         self.assertIn("Descomposición 2×2", md)
         self.assertIn("Auditoría GGUF", md)
+
+    def test_cli_panel_exige_codigo_revisado_y_flores_local(self):
+        base = [sys.executable, str(SCRIPTS_DIR / "panel_transferencia.py"), "--repo", str(RAIZ),
+                "--out-dir", str(self.base / "panel"), "--include-custom"]
+        r = subprocess.run(base, capture_output=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("--codigo-revisado", r.stderr)
+        r = subprocess.run(base + ["--codigo-revisado", "--docker-image", "x", "--eval-flores"],
+                           capture_output=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("--flores-dir", r.stderr)
 
 
 if __name__ == "__main__":

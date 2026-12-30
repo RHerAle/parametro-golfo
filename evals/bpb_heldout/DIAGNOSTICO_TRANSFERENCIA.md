@@ -1,15 +1,27 @@
 # Diagnóstico de transferencia, repetición y compatibilidad GGUF
 
-Con `evals/bpb_heldout/tools/diagnostico_transferencia.py` y el orquestador `scripts/run_phase0_panel.py` complementamos el examen oficial v1.2 sin tocar su métrica ni el fichero `LEADERBOARD.md`. El objetivo es separar qué parte de la mejora en BPB viene de copiar secuencias ya vistas en la ventana, qué parte generaliza a texto nuevo fuera de dominio y cuánto penaliza cada arquitectura al cuantizarla a `TQ2_0` en `llama.cpp`.
+## Qué hace y por qué
+
+La clasificación ordena los modelos por un solo número, el BPB ponderado del examen. Ese número no dice si una mejora viene de copiar o repetir n-gramas que el modelo ya ha visto en la ventana o de modelar mejor el texto nuevo, si aguanta fuera del dominio del examen ni si el modelo se puede desplegar en `llama.cpp`.
+
+Para lo primero separamos los bytes del examen según si su 3-grama de tokens ya había aparecido antes en la ventana. Los repetidos son el 10,74 % de los bytes y cuestan mucho menos, ya que en el `baseline` salen a 0,3257 de BPB frente a 1,2704 en los nuevos.
+
+Para lo segundo evaluamos el mismo checkpoint sobre FLORES devtest, frases sueltas en las cuatro lenguas. Los dos modelos que encabezan el examen, `machado` (0,9393) y `engram-moe-20m` (0,9430), también encabezan FLORES con 1,1781 y 1,1799, frente a 1,3708 del `baseline`.
+
+En cambio, `lorca`, `lorca-suave` y `cauce-moe16` ganan a `glm4-moe-32e` en los 3-gramas repetidos pero quedan detrás en FLORES. Las frases de FLORES miden unos 158 bytes y apenas hay nada que copiar, así que esta comparación no separa por sí sola la generalización del mecanismo de copia.
+
+Para lo tercero leemos las cabeceras de los pesos y, si la arquitectura figura en una lista fija con conversor GGUF, contamos qué parte de las matrices lineales no admite `TQ2_0`. En `qwen3-muon-5080` es el 74,07 % y en `baseline`, `normuon-v4` y `glm4-moe-32e` el 0,00 %, mientras que para los otros siete modelos no se da ninguna cifra porque no tienen conversor.
+
+La herramienta está en `evals/bpb_heldout/tools/diagnostico_transferencia.py` y el orquestador en `scripts/panel_transferencia.py`. Complementan el examen oficial v1.2 sin tocar su métrica ni el fichero `LEADERBOARD.md`.
 
 ## Qué mide la herramienta
 
-En lugar de quedarse solo con el BPB ponderado global, la evaluación añade cuatro comprobaciones sobre los mismos 600 documentos congelados con `max_seq_len = 1000` y `prefix_token_id = 1`:
+Además del BPB ponderado, la evaluación añade cuatro comprobaciones. La descomposición y el bootstrap usan los 600 documentos congelados con `max_seq_len = 1000` y `prefix_token_id = 1`, FLORES usa otro texto y la auditoría GGUF solo lee las cabeceras de los pesos.
 
-- Descomposición 2×2 por fuente y repetición de 3-gramas, es decir, separamos los bytes de `boletines_v0` y `persus_v1` según si el 3-grama actual ya apareció antes dentro de la ventana causal o si es nuevo. De esta forma podemos comprobar si una bajada de BPB sale sobre todo del copiado local o del modelado de lenguaje nuevo.
-- Evaluación fuera de dominio en `FLORES-200` devtest sobre castellano, catalán, gallego y euskera, para ver si las ganancias en el examen se mantienen en texto paralelo ajeno a los boletines y a Wikipedia.
+- Descomposición 2×2 por fuente y repetición de 3-gramas, es decir, separamos los bytes de `boletines_v0` y `persus_v1` según si el 3-grama de tokens del tokenizador oficial ya apareció antes dentro de la ventana causal o si es nuevo. De esta forma podemos comprobar si una bajada de BPB sale sobre todo del copiado local o del modelado de lenguaje nuevo.
+- Evaluación fuera de dominio en FLORES devtest sobre castellano, catalán, gallego y euskera, para ver si las ganancias en el examen se mantienen en texto paralelo de otra procedencia, del que no se ha comprobado su ausencia del corpus de entrenamiento.
 - Bootstrap pareado por estrato con 5000 réplicas y semilla `20261228`, usando los mismos índices de documentos para comparar dos modelos y sacar el intervalo de confianza del 95 % en cada lengua, fuente y partición.
-- Auditoría estática de compatibilidad GGUF y `llama.cpp`, que revisa si el modelo es nativo en Hugging Face y si sus matrices lineales cumplen `in_features % 256 == 0`, calculando qué porcentaje caería al respaldo `Q4_0` en lugar de `TQ2_0`.
+- Auditoría estática de compatibilidad GGUF y `llama.cpp`, que revisa si el modelo es nativo en Hugging Face y si sus matrices lineales cumplen `in_features % 256 == 0`, calculando qué porcentaje caería al respaldo `Q4_0` en lugar de `TQ2_0`. El porcentaje se calcula solo sobre las matrices lineales, sin embeddings, router ni vectores, y no se modela que `llama.cpp` pasa a F16 las matrices cuyo `ne[0]` tampoco es múltiplo de 32. Sin conversor GGUF no se da fallback, tamaño GGUF ni bpw.
 
 ## Uso y pruebas
 
@@ -19,14 +31,14 @@ Primero ejecutamos la batería de pruebas de la herramienta y la suite del repos
 python -m unittest discover -s tests -v
 ```
 
-Para evaluar un modelo nativo de Hugging Face en local con `FLORES-200` y generar su informe en JSON utilizamos este comando:
+Para evaluar un modelo nativo de Hugging Face en local con FLORES y generar su informe en JSON utilizamos este comando:
 
 ```bash
 python evals/bpb_heldout/tools/diagnostico_transferencia.py \
   --modelo <ruta_checkpoint_hf> \
   --repo . \
-  --flores-dir <ruta_flores200_devtest> \
-  --dtype fp16 \
+  --flores-dir <ruta_flores_devtest> \
+  --dtype fp32 \
   --batch-size 16 \
   --salida resultados/modelo.json
 ```
@@ -41,20 +53,22 @@ python evals/bpb_heldout/tools/diagnostico_transferencia.py \
   --salida resultados/bootstrap_a_vs_b.json
 ```
 
-El orquestador `scripts/run_phase0_panel.py` fija los 11 modelos públicos a sus revisiones exactas de Hugging Face. Por defecto solo procesa los 4 modelos nativos; para incluir modelos con código propio en `auto_map` hace falta pasar `--include-custom` y conviene aislarlos con `--docker-image` sin acceso a red:
+El orquestador `scripts/panel_transferencia.py` fija los 11 modelos públicos a sus revisiones exactas de Hugging Face. Por defecto solo procesa los 4 modelos nativos. Los modelos con código propio en `auto_map` requieren `--include-custom` y `--codigo-revisado`, este último después de leer su código en la revisión fijada, y conviene aislarlos con `--docker-image`, que no tiene acceso a la red. Sin esa imagen, el código remoto se ejecuta en el host.
 
 ```bash
-python scripts/run_phase0_panel.py --repo . --native-only --dtype fp16 --flores-dir <ruta_flores200_devtest>
-python scripts/run_phase0_panel.py --repo . --include-custom --docker-image <imagen_eval> --flores-dir <ruta_flores200_devtest>
+python scripts/panel_transferencia.py --repo . --native-only --dtype fp32 --flores-dir <ruta_flores_devtest>
+python scripts/panel_transferencia.py --repo . --include-custom --codigo-revisado --docker-image <imagen_eval> --flores-dir <ruta_flores_devtest>
 ```
+
+Sin `--flores-dir` la herramienta puede descargar FLORES+ (`openlanguagedata/flores_plus`) o, si falla, FLORES-200 (`facebook/flores`), ambos con revisión fijada y licencia CC BY-SA 4.0. El JSON de salida guarda la versión y la revisión, o el sha256 de cada fichero local.
 
 ## Resultados en los 11 modelos públicos
 
-En las cinco tablas siguientes recogemos la auditoría unificada medida en FP32 con ventana `max_seq_len = 1000` y `prefix_token_id = 1`. Como podemos comprobar, los dos modelos en cabeza lideran tanto en el examen como en `FLORES-200`, aunque presentan un fallback elevado a `Q4_0` si se llevan a `TQ2_0`.
+En las cinco tablas siguientes recogemos la auditoría unificada medida en FP32 con ventana `max_seq_len = 1000` y `prefix_token_id = 1`. Como podemos comprobar, los dos modelos en cabeza lideran tanto en el examen como en FLORES. Las cifras publicadas usan el split `devtest` de FLORES-200 original (1012 frases por lengua): los cuatro ficheros locales coinciden byte a byte con `spa_Latn`, `cat_Latn`, `glg_Latn` y `eus_Latn` de `https://dl.fbaipublicfiles.com/nllb/flores200_dataset.tar.gz` (sha256 del archivo `b8b0b76783024b85797e5cc75064eb83fc5288b41e9654dabc7be6ae944011f6`), no con FLORES+.
 
-### 1. BPB global, por lengua, por fuente y `FLORES-200`
+### 1. BPB global, por lengua, por fuente y FLORES
 
-| Modelo | Tipo | Decl. | Medido | ES | CA | GL | EU | Boletines | Wiki | FLORES-200 |
+| Modelo | Tipo | Decl. | Medido | ES | CA | GL | EU | Boletines | Wiki | FLORES |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `baseline` | native | 1,1688 | 1,1688 | 1,0491 | 1,1735 | 1,2297 | 1,3424 | 0,9461 | 1,2178 | 1,3708 |
 | `normuon-v4` | native | 1,0830 | 1,0830 | 0,9710 | 1,0818 | 1,1409 | 1,2505 | 0,8583 | 1,1325 | 1,2968 |
@@ -70,7 +84,7 @@ En las cinco tablas siguientes recogemos la auditoría unificada medida en FP32 
 
 ### 2. Descomposición 2×2 por fuente y repetición de 3-gramas
 
-Observamos que los 3-gramas repetidos dentro de la ventana representan el 10,74 % de los bytes del examen, y también que modelos con copia dedicada como `loop-74m-copy`, `lorca` o `cauce-moe16` reducen mucho esa parte mientras `glm4-moe-32e` mantiene mejor resultado en `FLORES-200` que esos tres modelos:
+Observamos que los 3-gramas repetidos dentro de la ventana representan el 10,74 % de los bytes del examen. En esa parte, `loop-74m-copy`, `lorca` y `cauce-moe16`, con copia dedicada, se quedan en 0,2226, 0,2142 y 0,2142 de BPB frente a 0,2610 de `glm4-moe-32e`, que en FLORES obtiene 1,2399 frente a 1,2901, 1,2515 y 1,2478:
 
 | Modelo | % bytes rep3 | rep3 global | nov3 global | bol/rep3 | bol/nov3 | wiki/rep3 | wiki/nov3 |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -86,23 +100,25 @@ Observamos que los 3-gramas repetidos dentro de la ventana representan el 10,74 
 | `engram-moe-20m` | 10,74 % | 0,1972 | 1,0329 | 0,1549 | 0,8597 | 0,2163 | 1,0688 |
 | `machado` | 10,74 % | 0,1971 | 1,0288 | 0,1578 | 0,8592 | 0,2149 | 1,0639 |
 
+Copiar dentro de la ventana es una capacidad permitida por las reglas y no indica contaminación. Las frases de FLORES miden unos 158 bytes, así que FLORES apenas puede premiar la copia y la comparación no separa generalización de mecanismo.
+
 ### 3. Auditoría GGUF y `llama.cpp`
 
-De los 11 modelos auditados, solo `baseline`, `normuon-v4` y `glm4-moe-32e` son a la vez nativos en Hugging Face, compatibles con `llama.cpp` y libres de respaldo `Q4_0`:
+De los 11 modelos auditados, solo `baseline`, `normuon-v4` y `glm4-moe-32e` son a la vez nativos en Hugging Face, de una arquitectura presente en `llama.cpp` y sin respaldo `Q4_0`. La arquitectura se marca según una lista fija de arquitecturas con conversor; no se ha convertido ni cuantizado ningún modelo.
 
-| Modelo | Arquitectura | Nativo HF | `llama.cpp` | Params | Fallback Q4_0 | BF16 (MiB) | GGUF est. (MiB) | bpw est. |
+| Modelo | Arquitectura | Nativo HF | Arquitectura en `llama.cpp` | Params | Fallback Q4_0 | BF16 (MiB) | GGUF est. (MiB) | bpw est. |
 |---|---|---|---|---:|---:|---:|---:|---:|
 | `baseline` | `GPTNeoXForCausalLM` | sí | sí | 97 638 912 | 0,00 % | 186,23 | 28,10 | 2,414 |
 | `normuon-v4` | `GPTNeoXForCausalLM` | sí | sí | 97 638 912 | 0,00 % | 186,23 | 28,10 | 2,414 |
 | `qwen3-muon-5080` | `Qwen3ForCausalLM` | sí | sí | 76 862 720 | 74,07 % | 146,60 | 36,30 | 3,962 |
 | `glm4-moe-32e` | `Glm4MoeForCausalLM` | sí | sí | 327 891 328 | 0,00 % | 625,40 | 83,81 | 2,144 |
-| `loop-70m-pure` | `SotaLoopForCausalLM` | no | no | 69 811 886 | 0,00 % | 133,16 | 17,22 | 2,069 |
-| `loop-74m-copy` | `SotaLoopForCausalLM` | no | no | 74 254 512 | 5,72 % | 141,63 | 19,56 | 2,209 |
-| `lorca` | `Gen27ForCausalLM` | no | no | 97 641 562 | 73,02 % | 186,24 | 44,79 | 3,848 |
-| `lorca-suave` | `Gen27ForCausalLM` | no | no | 97 641 562 | 73,02 % | 186,24 | 44,79 | 3,848 |
-| `cauce-moe16` | `CauceMoELM` | no | no | 232 771 648 | 38,34 % | 443,98 | 83,73 | 3,018 |
-| `engram-moe-20m` | `Sub1V8ForCausalLM` | no | no | 334 379 281 | 100,00 % | 637,78 | 180,07 | 4,517 |
-| `machado` | `Gen27ForCausalLM` | no | no | 330 475 264 | 82,89 % | 630,33 | 161,78 | 4,107 |
+| `loop-70m-pure` | `SotaLoopForCausalLM` | no | no | 69 811 886 | n/a (sin conversor GGUF) | 133,16 | n/a (sin conversor GGUF) | n/a (sin conversor GGUF) |
+| `loop-74m-copy` | `SotaLoopForCausalLM` | no | no | 74 254 512 | n/a (sin conversor GGUF) | 141,63 | n/a (sin conversor GGUF) | n/a (sin conversor GGUF) |
+| `lorca` | `Gen27ForCausalLM` | no | no | 97 641 562 | n/a (sin conversor GGUF) | 186,24 | n/a (sin conversor GGUF) | n/a (sin conversor GGUF) |
+| `lorca-suave` | `Gen27ForCausalLM` | no | no | 97 641 562 | n/a (sin conversor GGUF) | 186,24 | n/a (sin conversor GGUF) | n/a (sin conversor GGUF) |
+| `cauce-moe16` | `CauceMoELM` | no | no | 232 771 648 | n/a (sin conversor GGUF) | 443,98 | n/a (sin conversor GGUF) | n/a (sin conversor GGUF) |
+| `engram-moe-20m` | `Sub1V8ForCausalLM` | no | no | 334 379 281 | n/a (sin conversor GGUF) | 637,78 | n/a (sin conversor GGUF) | n/a (sin conversor GGUF) |
+| `machado` | `Gen27ForCausalLM` | no | no | 330 475 264 | n/a (sin conversor GGUF) | 630,33 | n/a (sin conversor GGUF) | n/a (sin conversor GGUF) |
 
 ### 4. Bootstrap pareado frente a `baseline`
 
@@ -123,7 +139,7 @@ En las dos tablas siguientes calculamos `Δ = referencia - modelo`, así que un 
 
 ### 5. Bootstrap pareado frente a `glm4-moe-32e`
 
-Cuando tomamos `glm4-moe-32e` como referencia, vemos que `lorca`, `lorca-suave` y `cauce-moe16` le ganan en 3-gramas repetidos pero quedan por debajo en `FLORES-200` con todo el intervalo de confianza del 95 % negativo:
+Cuando tomamos `glm4-moe-32e` como referencia, vemos que `lorca`, `lorca-suave` y `cauce-moe16` le ganan en 3-gramas repetidos pero quedan por debajo en FLORES con todo el intervalo de confianza del 95 % negativo (véase la nota bajo la tabla 2):
 
 | Modelo | Δ ponderado [IC95] | Δ boletines | Δ wiki | Δ rep3 | Δ nov3 | Δ FLORES |
 |---|---|---|---|---|---|---|
@@ -140,4 +156,4 @@ Cuando tomamos `glm4-moe-32e` como referencia, vemos que `lorca`, `lorca-suave` 
 
 ## Límites y seguridad
 
-Hay que tener en cuenta que estas métricas son diagnósticas y no sustituyen el protocolo oficial de evaluación ni modifican `LEADERBOARD.md`. Por seguridad, la CLI bloquea la carga de cualquier checkpoint con `auto_map` si no se indica `--codigo-revisado`, y rechaza referencias externas sin una revisión hexadecimal de 40 caracteres fijada de antemano.
+Hay que tener en cuenta que estas métricas son diagnósticas y no sustituyen el protocolo oficial de evaluación ni modifican `LEADERBOARD.md`. Por seguridad, la CLI bloquea la carga de cualquier checkpoint con `auto_map` si no se indica `--codigo-revisado`, y rechaza cualquier `auto_map` que apunte a otro repositorio.

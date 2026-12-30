@@ -74,7 +74,6 @@ Herramientas que desagregan el BPB de una ejecución de lm-eval con `--log_sampl
 - `tools/analizar_examen.py`: estadísticas del examen congelado (documentos, bytes, tokens, concentración top-k, ventanas de eval) y verificación de los números del issue #19.
 - `tools/bpb_por_posicion.py`: BPB por posición dentro de la ventana, contexto efectivo e índice de ventana sobre un checkpoint. Necesita `torch` y `transformers>=4.57,<5`; el resto solo la biblioteca estándar y `tokenizers`.
 - `tools/contexto_core.py`: módulo común con el ventaneo (réplica literal de `get_rolling_token_windows` y `make_disjoint_window` de lm-eval 0.4.13, Apache-2.0, © EleutherAI), los bytes UTF-8 por token y la carga y validación de ejecuciones.
-- `tools/diagnostico_transferencia.py`: descomposición 2×2 por fuente y repetición de 3-gramas en la ventana causal, evaluación fuera de dominio en `FLORES-200` devtest, bootstrap pareado por estrato (5000 réplicas) y auditoría estática de compatibilidad GGUF / `TQ2_0`. Detalles y resultados sobre 11 modelos públicos en [DIAGNOSTICO_TRANSFERENCIA.md](DIAGNOSTICO_TRANSFERENCIA.md).
 
 ```bash
 # desde la raíz del repo; RUNA y RUNB son salidas de lm-eval con --log_samples
@@ -84,6 +83,14 @@ python evals/bpb_heldout/tools/diagnostico_bpb.py --run RUNA --comparar RUNB --r
 ```
 
 Las pruebas están en `tests/test_diagnosticos.py` y se ejecutan con `python -m unittest discover -s tests -v`. Usan ejecuciones sintéticas con el formato de lm-eval 0.4.13 sobre los metadatos reales de los 600 documentos. Los cinco cortes del baseline están publicados en [`rubenfb23/parametro-golfo-baseline`](https://huggingface.co/rubenfb23/parametro-golfo-baseline) (issue #22), así que los diagnósticos se pueden ejecutar sobre pesos reales con los comandos de arriba.
+
+## Diagnóstico de transferencia, repetición y GGUF
+
+### Qué hace y por qué
+
+El BPB del examen no dice si una mejora viene de copiar n-gramas ya vistos en la ventana o de modelar mejor el texto nuevo, si aguanta en otro dominio ni si el modelo se puede desplegar en `llama.cpp`. `tools/diagnostico_transferencia.py` ejecuta el checkpoint por su cuenta y separa los bytes según si su 3-grama se repite, lo evalúa además sobre FLORES devtest y lee las cabeceras de los pesos para estimar, solo en arquitecturas con conversor, el respaldo de `TQ2_0`.
+
+En los 11 modelos públicos medidos, los 3-gramas repetidos son el 10,74 % de los bytes, y los dos modelos que encabezan el examen también encabezan FLORES. El método, los límites y las tablas están en [DIAGNOSTICO_TRANSFERENCIA.md](DIAGNOSTICO_TRANSFERENCIA.md).
 
 ## Repetir la comprobación de contaminación
 
