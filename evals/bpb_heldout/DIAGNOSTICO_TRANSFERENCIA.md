@@ -8,7 +8,7 @@ Para lo primero separamos los bytes del examen según si su 3-grama de tokens ya
 
 Para lo segundo evaluamos el mismo checkpoint sobre FLORES devtest, frases sueltas en las cuatro lenguas. Los dos modelos que encabezan el examen, `machado` (0,9393) y `engram-moe-20m` (0,9430), también encabezan FLORES con 1,1781 y 1,1799, frente a 1,3708 del `baseline`.
 
-En cambio, `lorca`, `lorca-suave` y `cauce-moe16` ganan a `glm4-moe-32e` en los 3-gramas repetidos pero quedan detrás en FLORES. Las frases de FLORES miden unos 158 bytes y apenas hay nada que copiar, así que esta comparación no separa por sí sola la generalización del mecanismo de copia.
+En cambio, `lorca`, `lorca-suave` y `cauce-moe16` ganan a `glm4-moe-32e` en los 3-gramas repetidos pero quedan detrás en FLORES. Las frases de FLORES miden unos 148 bytes de media y apenas hay nada que copiar, así que esta comparación no separa por sí sola la generalización del mecanismo de copia.
 
 Para lo tercero leemos las cabeceras de los pesos y, si la arquitectura figura en una lista fija con conversor GGUF, contamos qué parte de las matrices lineales no admite `TQ2_0`. En `qwen3-muon-5080` es el 74,07 % y en `baseline`, `normuon-v4` y `glm4-moe-32e` el 0,00 %, mientras que para los otros siete modelos no se da ninguna cifra porque no tienen conversor.
 
@@ -100,7 +100,7 @@ Observamos que los 3-gramas repetidos dentro de la ventana representan el 10,74 
 | `engram-moe-20m` | 10,74 % | 0,1972 | 1,0329 | 0,1549 | 0,8597 | 0,2163 | 1,0688 |
 | `machado` | 10,74 % | 0,1971 | 1,0288 | 0,1578 | 0,8592 | 0,2149 | 1,0639 |
 
-Copiar dentro de la ventana es una capacidad permitida por las reglas y no indica contaminación. Las frases de FLORES miden unos 158 bytes, así que FLORES apenas puede premiar la copia y la comparación no separa generalización de mecanismo.
+Copiar dentro de la ventana es una capacidad permitida por las reglas y no indica contaminación. Las frases de FLORES miden unos 148 bytes de media, así que FLORES apenas puede premiar la copia y la comparación no separa generalización de mecanismo.
 
 ### 3. Auditoría GGUF y `llama.cpp`
 
