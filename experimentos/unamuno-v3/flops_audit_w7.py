@@ -12,7 +12,7 @@ Critical fix over naive `FlopCounterMode` on `F.grouped_mm`:
   EMA (`3 * N_tot * steps`), 2-depth ROSA (`2 * 64 * T * tokens`), and lexical/Engram hash index ops.
 - Conservatively counts `morph_emb` AND `value_emb_tables` as 100% ACTIVE in `6 * N_act * D`!
 
-unamuno-v2 additions:
+mHC option additions:
 - mHC: its projections and the FP32 stream-mixing matmul are counted by `FlopCounterMode`; the
   element-wise rest (RMSNorm over n*D, softmax/sigmoid, Sinkhorn, stream read/write, stream means
   and broadcasts) is added explicitly by `mhc_elementwise_flops_per_token` x 3 (forward + backward).

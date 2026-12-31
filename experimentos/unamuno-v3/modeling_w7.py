@@ -20,7 +20,7 @@ Wave 7 frontier upgrades engineered for the strict <= 500k-distinct-row Minigolf
 Strictly causal, zero persistent cross-call state, deterministic FP32 eval dispatch
 passing PR #149 (<1e-5 future causality, <1e-5 batch independence, <1e-5 logsumexp_err).
 
-unamuno-v2 (Ricardo Heredia Alessandrello, 2026): copied from Iznardo/parametro-golfo@f2c477a
+mHC option (Ricardo Heredia Alessandrello, 2026): copied from Iznardo/parametro-golfo@f2c477a
 (Apache-2.0) and modified to add optional 4-stream Manifold-Constrained Hyper-Connections
 (`mhc_streams`, ported from DAG00DAG33/parametro-golfo@1e94650, PR #190). With the default
 `mhc_streams=1` the computation is the original alberti-v4 one (checked bit for bit in tests/).
@@ -238,7 +238,7 @@ class Gen27W7Config(PretrainedConfig):
         suffix_recency_decay: float = 0.5,
         z_loss_weight: float = 1e-4,
         logit_calib: bool = True,
-        # mHC (unamuno-v2): 1 = original alberti-v4 residual, n > 1 = n-stream hyper-connections
+        # mHC: 1 = original alberti-v4 residual, n > 1 = n-stream hyper-connections
         mhc_streams: int = 1,
         mhc_sinkhorn_iters: int = 6,
         # Group-256 ternary QAT (unamuno-v3): on while training; exported checkpoints set it off
@@ -1390,7 +1390,7 @@ class Gen27W7ForCausalLM(PreTrainedModel):
         # Precompute symmetric VE vectors if enabled
         ve_vecs = [ve(ids) for ve in self.value_emb_tables] if self.value_emb_tables is not None else None
 
-        # mHC (unamuno-v2): h is [B, T, n, D]. Every injection outside the blocks (PLE, mid lex, mid ROSA,
+        # mHC: h is [B, T, n, D]. Every injection outside the blocks (PLE, mid lex, mid ROSA,
         # Engram, readout/backout taps) reads the stream mean and adds its delta to all n streams. A doubly
         # stochastic H_res keeps that mean, so with n = 1 these are exactly the original updates.
         mhc_n = c.mhc_streams

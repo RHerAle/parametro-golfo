@@ -16,7 +16,7 @@ Key Wave 7 improvements:
      or fused AdamW when `use_ademamix=False`.
 3. Exact `total_flops(steps)` accounting for all 2D trunk NS-5, all 3D MoE NS-3, and AdEMAMix ops.
 
-unamuno-v2: mHC parameters (`*.mhc_attn.*`, `*.mhc_moe.*`) always go to AdamW with wd=0 — the
+mHC option: mHC parameters (`*.mhc_attn.*`, `*.mhc_moe.*`) always go to AdamW with wd=0 — the
 coefficient projection like the other gates (lr_head), biases and alphas like scalars (lr_scalar),
 so weight decay never pulls H_res away from its identity start. Without mHC nothing changes.
 """

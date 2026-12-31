@@ -16,7 +16,7 @@ Key Wave 7 features:
 - 100% honest FLOPs audit (`use_grouped_mm=False` in `FlopCounterMode`) verified before step 1!
 - Exports self-contained HF checkpoints (`ck_010..ck_100` + optional `ck_100_raw`) with `modeling_w7.py`.
 
-unamuno-v2: adds `--mhc-streams` (default 1 = alberti-v4 unchanged; 4 = mHC of PR #190).
+mHC option: adds `--mhc-streams` (default 1 = alberti-v4 unchanged; 4 = mHC of PR #190).
 unamuno-v3: presets `unamuno_v3_e32` / `unamuno_v3_e64` (TQ2_0-aligned widths), trained in float.
 Group-256 ternary QAT (`tq2_qat.py`) is off unless `--tq2-start` and `--tq2-full` are given: lam = 0 up to
 `--tq2-start` of the steps, linear ramp, lam = 1 from `--tq2-full` on. lam is a function of the step, so a
