@@ -5,7 +5,7 @@
  ],
  "semana": "2026-S53",
  "base": "baseline",
- "aporta": "alberti-v4 (Iznardo, PR #193) con los saltos U-Net y la mezcla x0 sustituidos por hiperconexiones mHC de 4 streams (DAG00DAG33, PR #190). Es el único cambio y no aporta nada medible: 0,9530 BPB frente a 0,9534 de alberti-v4, una diferencia menor que el ruido entre semillas. Resultado negativo, con el run completo en una RTX 5090 de 32 GB.",
+ "aporta": "alberti-v4 (Iznardo, PR #193) con los saltos U-Net y la mezcla x0 sustituidos por hiperconexiones mHC de 4 streams (DAG00DAG33, PR #190), entrenado entero en una sola RTX 5090 de 32 GB: 0,9530 BPB en 4,59 h. Es el único cambio de arquitectura. Queda 0,4 mBPB por debajo de alberti-v4 (0,9534), dentro del ruido entre semillas.",
  "cambios": [
   "Base: alberti-v4 de Iznardo (PR #193, commit f2c477a), preset alberti_v4_b, sin cambios salvo el residual. alberti-v4 aún no está fusionado, así que las líneas que siguen a la primera resumen alberti-v4 con el texto de su envío.",
   "ÚNICO CAMBIO respecto a alberti-v4: el residual pasa a 4 streams con hiperconexiones mHC (H_pre softmax, H_post 2*sigmoid, H_res 4x4 con 6 iteraciones de Sinkhorn-Knopp) alrededor de las 36 subcapas, como en la PR #190 de DAG00DAG33. Sustituye a los saltos U-Net por canal y a la mezcla x0 de cada capa. PLE, léxico, ROSA, Engram, ReadoutSkip y backout leen la media de los streams y escriben en los 4 por igual. Los parámetros de mHC van a AdamW sin weight decay. Suma 1.756.620 parámetros activos.",
