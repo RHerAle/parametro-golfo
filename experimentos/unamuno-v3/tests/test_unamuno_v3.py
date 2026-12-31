@@ -1,5 +1,5 @@
 """Tests en CPU de unamuno-v3 (alberti-v4 alineado a TQ2_0, entrenado en float; QAT ternario Group-256
-opcional, que usará la fase 2; mHC opcional de v2).
+opcional y fase 2 de QAT con destilación, `qat_tq2.py`; mHC opcional de v2).
 
 Ejecutar desde la raíz del repositorio:  python -m pytest -q experimentos/unamuno-v3/tests
 """
@@ -31,7 +31,10 @@ from modeling_w7 import (  # noqa: E402
     sinkhorn_knopp,
 )
 from optim_w7 import NorMuonW7Optim  # noqa: E402
-from tq2_qat import tq2_audit, tq2_export_state_dict, tq2_lambda, tq2_refresh  # noqa: E402
+from qat_tq2 import build_qat_optim, export_ck_tq2, load_student_teacher, qat_flops, qat_step, teacher_row_flops  # noqa: E402
+from tq2_qat import (  # noqa: E402
+    distill_loss, freeze_for_qat, mix_logprobs, teacher_topk, tq2_audit, tq2_export_state_dict, tq2_lambda, tq2_refresh,
+)
 
 PRESETS = ("unamuno_v3_e32", "unamuno_v3_e64")
 
@@ -179,6 +182,17 @@ def test_tq2_lam0_identical_to_no_quantizer():
         assert (plain(ids).logits - qat(ids).logits).abs().max() > 1e-3
 
 
+def _assert_tq2_blocks(w: torch.Tensor, name: str):
+    """Every block of 256 along in_features holds at most {-a, 0, +a}, with a > 0 representable in FP16."""
+    assert w.dtype == torch.float32
+    blocks = w.reshape(-1, 256)
+    a_blk = blocks.abs().amax(dim=-1, keepdim=True)
+    assert torch.equal(a_blk.half().float(), a_blk), name
+    assert ((blocks == 0) | (blocks == a_blk) | (blocks == -a_blk)).all(), name
+    assert (a_blk > 0).all(), name
+    return blocks, a_blk
+
+
 # (2) lam = 1: exported checkpoint == training model in eval, with exact TQ2_0 blocks
 def test_tq2_export_lam1_reload_trust_remote_code(tmp_path):
     from safetensors.torch import load_file
@@ -223,13 +237,7 @@ def test_tq2_export_lam1_reload_trust_remote_code(tmp_path):
     assert audit["lam"] == 1.0 and audit["tensores_ternarios"] == len(net.tq2_targets()) == 4 * 6 + 1
     assert audit["elementos_ternarios"] == sum(w.numel() for _, w, _ in net.tq2_targets())
     for name, w_latent, delta in net.tq2_targets():
-        w = sd[name]
-        assert w.dtype == torch.float32
-        blocks = w.reshape(-1, 256)
-        a_blk = blocks.abs().amax(dim=-1, keepdim=True)
-        assert torch.equal(a_blk.half().float(), a_blk), name  # scale representable in FP16
-        assert ((blocks == 0) | (blocks == a_blk) | (blocks == -a_blk)).all(), name  # values in {-a, 0, +a}
-        assert (a_blk > 0).all(), name
+        blocks, a_blk = _assert_tq2_blocks(sd[name], name)
         train_w = (w_latent + delta).reshape(-1, 256)  # weights the training forward used
         alpha32 = train_w.abs().amax(dim=-1, keepdim=True)
         assert torch.equal(blocks / a_blk, (train_w / alpha32).round()), name  # same trits
@@ -453,6 +461,16 @@ def test_router_fix_matches_counted_router():
         net.load_tokenizer_tables(tables)
         f[e] = _measure_math_flops(net, 1, 32, "cpu")
     assert f[8] - f[4] == 6 * 4 * 256 * (8 - 4) * 32
+    # teacher of phase 2 (forward only): a third of it
+    t = {e: teacher_row_flops(_tiny_e(tables, e), 32, 16, "cpu") for e in (4, 8)}
+    assert t[8] - t[4] == 2 * 4 * 256 * (8 - 4) * 32
+
+
+def _tiny_e(tables, e: int):
+    torch.manual_seed(0)
+    net = Gen27W7ForCausalLM(Gen27W7Config(**(_tiny_kwargs(tables, aligned=True) | dict(moe_experts=e)))).train()
+    net.load_tokenizer_tables(tables)
+    return net
 
 
 @functools.lru_cache(maxsize=None)
@@ -505,3 +523,143 @@ def test_active_params_recounted():
     act = {p: count_model_params_w7(_meta_net(p))["activos"] for p in ("alberti_v4_b",) + PRESETS}
     assert act["alberti_v4_b"] == 64_600_406  # PR #193
     assert act["unamuno_v3_e32"] == 61_926_038 and act["unamuno_v3_e64"] == 62_220_950
+
+
+# (7) phase 2: QAT with self-distillation from a float checkpoint (qat_tq2.py)
+def test_mix_logprobs_equals_forward():
+    ids, _ = _batch()
+    for net in (_tiny(1), _tiny(4), _tiny(1, tq2=True)):
+        _wake_up(net)
+        if net.config.tq2_qat:
+            tq2_refresh(net, 1.0)
+        net.eval()
+        with torch.no_grad():
+            lp = mix_logprobs(net, net.distributions(ids, aux=False, use_grouped_mm=False), ids)
+            assert torch.equal(lp, net(ids).logits)
+
+
+def test_qat_phase2_distill_and_export(tmp_path):
+    from safetensors.torch import load_file
+    from transformers import AutoModelForCausalLM
+
+    sys.path.insert(0, str(ROOT / "evals" / "bpb_heldout" / "tools"))
+    from evaluar_ejecucion import cargar_firma_tokenizador, validar_checkpoint
+    from train_w7 import load_snapshot, save_hf_checkpoint_w7, save_snapshot
+
+    tables = _official_tables()
+    kw = _tiny_kwargs(tables, vocab_size=16384, aligned=True)
+    torch.manual_seed(0)
+    flt = Gen27W7ForCausalLM(Gen27W7Config(**kw))
+    flt.load_tokenizer_tables(tables)
+    _wake_up(flt)
+    src = tmp_path / "ck_100_raw"  # float checkpoint, as phase 1 saves it
+    save_hf_checkpoint_w7(flt, flt.state_dict(), TOKENIZER, src)
+    assert not (src / "tq2_audit.json").exists()
+
+    net, teacher = load_student_teacher(lambda: Gen27W7Config(**kw), src, "cpu")
+    assert net.config.tq2_qat and not teacher.config.tq2_qat and not any(p.requires_grad for p in teacher.parameters())
+    gen = torch.Generator().manual_seed(9)
+    tok = torch.randint(2, 16384, (4, 33), generator=gen)
+    tok[1, 11] = 1
+    with torch.no_grad():  # lam = 0: the student is the float model
+        assert torch.equal(net.eval()(tok[:, :-1]).logits, flt.eval()(tok[:, :-1]).logits)
+        net.train()
+        t_logp, t_idx = teacher_topk(teacher, tok[:, :-1], 64)
+        _, _, kl0 = distill_loss(net, tok[:, :-1], tok[:, 1:], t_logp, t_idx, 0.5)
+        assert t_logp.shape == (4, 32, 64) and (t_logp.exp().sum(-1) <= 1 + 1e-5).all()
+        assert abs(kl0.item()) < 1e-6  # student == teacher -> KL = 0
+        tq2_refresh(net, 1.0)
+        kl_start = distill_loss(net, tok[:, :-1], tok[:, 1:], t_logp, t_idx, 0.5)[2].item()
+        tq2_refresh(net, 0.0)
+    assert kl_start > 1e-4  # ternarizing moves the output distribution
+
+    frozen = freeze_for_qat(net)
+    assert "tokens.weight" in frozen and "layers.0.router.weight" in frozen and "lex_embs.0.weight" in frozen
+    assert not any(n in frozen for n, _, _ in net.tq2_targets()) and "head.weight" not in frozen
+    # 12 steps of the recipe (CE + KL), then 6 of KL alone: on one repeated random batch the CE term memorises
+    # it and pulls away from the teacher, so the distillation gradient is checked on its own
+    steps, sched = 18, {"start": 0.0, "full": 0.2, "steps": 18}
+
+    def kl_w(i):
+        return 0.5 if i < 12 else 1.0
+
+    opt = build_qat_optim(net, 4, steps, lr_scale=0.1)
+    before = {n: p.detach().clone() for n, p in net.named_parameters()}
+    teacher_before = {n: p.detach().clone() for n, p in teacher.named_parameters()}
+    log = []
+    for i in range(steps):
+        log.append(qat_step(net, teacher, opt, i, steps, tok, 2, 0.2, kl_w(i), 64, "cpu"))
+        if i == 4:
+            save_snapshot(tmp_path / "state.pt", 5, 0.0, net, None, opt, sched)
+    lams = [r["tq2_lam"] for r in log]
+    assert lams[0] == pytest.approx(1 / 3, abs=1e-4) and lams[1] < 1.0 and lams[2:] == [1.0] * (steps - 2)
+    assert all(r["loss"] == pytest.approx(0.5 * r["ce"] + 0.5 * r["kl"], abs=2e-5) and r["kl"] > 0 for r in log[:12])
+    assert log[11]["loss"] < log[2]["loss"], [r["loss"] for r in log]  # lam = 1 from step 3: the loss goes down
+    assert log[-1]["kl"] < log[12]["kl"], [r["kl"] for r in log]  # and so does the KL to the teacher
+    print("fase 2 diminuta:", json.dumps({"kl_lam1_inicial": kl_start, "loss": [r["loss"] for r in log], "kl": [r["kl"] for r in log]}))
+    after = dict(net.named_parameters())
+    assert all(torch.equal(after[n], before[n]) for n in frozen)
+    assert all(not torch.equal(after[n], before[n]) for n, _, _ in net.tq2_targets())  # latent weights move
+    assert not torch.equal(after["head.weight"], before["head.weight"])  # float parameters around them too
+    assert all(torch.equal(p, teacher_before[n]) for n, p in teacher.named_parameters())
+
+    # resume from step 5: same lam and same losses
+    net2, _ = load_student_teacher(lambda: Gen27W7Config(**kw), src, "cpu")
+    freeze_for_qat(net2)
+    opt2 = build_qat_optim(net2, 4, steps, lr_scale=0.1)
+    start, _ = load_snapshot(tmp_path / "state.pt", net2, None, opt2, "cpu", sched)
+    log2 = [qat_step(net2, teacher, opt2, i, steps, tok, 2, 0.2, kl_w(i), 64, "cpu") for i in range(start, steps)]
+    assert [r["tq2_lam"] for r in log2] == lams[5:]
+    assert max(abs(a["loss"] - b["loss"]) for a, b in zip(log2, log[5:])) < 1e-4
+
+    # exported checkpoint: ternary by blocks, quantizer off, same logits as the student in eval
+    dst = tmp_path / "ck_tq2"
+    export_ck_tq2(net, TOKENIZER, dst)
+    validar_checkpoint(dst, cargar_firma_tokenizador(TOKENIZER))
+    sd = load_file(str(dst / "model.safetensors"))
+    for name, _, _ in net.tq2_targets():
+        _assert_tq2_blocks(sd[name], name)
+    for name in frozen:  # the frozen tables are the phase-1 ones
+        assert torch.equal(sd[name], before[name]), name
+    audit = json.loads((dst / "tq2_audit.json").read_text(encoding="utf-8"))
+    assert audit["lam"] == 1.0 and audit["elementos_ternarios"] == sum(w.numel() for _, w, _ in net.tq2_targets())
+    re = AutoModelForCausalLM.from_pretrained(dst, trust_remote_code=True).eval()
+    assert re.config.tq2_qat is False and re.config.tq2_lam == 1.0
+    tq2_refresh(net, 1.0)
+    net.eval()
+    with torch.no_grad():
+        diff = (net(tok[:, :-1]).logits - re(tok[:, :-1]).logits).abs().max().item()
+    assert diff < 5e-3, diff  # FP16 rounding of the block scales, as in test (2)
+    with pytest.raises(ValueError):  # a ternary checkpoint is not a valid starting point
+        load_student_teacher(lambda: Gen27W7Config(**kw), dst, "cpu")
+
+
+@pytest.mark.slow
+def test_qat_phase2_default_flops(monkeypatch):
+    """FLOPs that the default phase 2 of unamuno_v3_e32 declares (50 M tokens, batch 64, micro 4)."""
+    import flops_audit_w7
+
+    steps = 50_000_000 // 1000 // 64
+    full = _meta_net("unamuno_v3_e32", tq2_qat=True)
+    freeze_for_qat(full)
+    with torch.device("meta"):
+        opt = build_qat_optim(full, 64, steps, 0.1)
+    # student: the float measurement of the phase-1 test (no frozen parameters: an upper bound)
+    row, fixed = _row_and_fixed_flops("unamuno_v3_e32")
+    monkeypatch.setattr(flops_audit_w7, "_measure_math_flops", lambda net, bsz, seq_len, device: bsz * row + fixed)
+    small_cfg = _meta_net("unamuno_v3_e32").config
+    small_cfg.moe_experts, small_cfg.lex_buckets, small_cfg.engram_buckets = 4, 4099, 1031
+    stub = type("Stub", (), {"config": small_cfg, "training": True, "train": lambda self: self})()
+    audit = audit_flops_w7(full, opt, 64, 4, steps, 1000, "cpu", use_ema=False, measure_net=stub)
+    # teacher: forward of the same FLOP-equivalent copy, plus the router difference (2 * L * D * dE per token)
+    torch.manual_seed(0)
+    small = Gen27W7ForCausalLM(small_cfg)
+    small.load_tokenizer_tables(_official_tables())
+    small = small.to(torch.bfloat16).train()
+    t_row = teacher_row_flops(small, 1000, 64, "cpu") + 2 * 18 * 512 * (32 - 4) * 1000
+    res = qat_flops(audit, t_row, full.config.vocab_size)
+    print("qat", json.dumps(res), json.dumps({"teacher_row": t_row, "opt": audit["breakdown"]["optimizer"]}))
+    assert res["tokens"] == 49_984_000 and res["steps"] == 781
+    assert res["alumno_cuantizador"] > 0 and res["profesor_forward"] > 0
+    assert res["flops_declarados"] == max(res["flops_8nd_activos"], res["flops_extendida"])
+    assert 0.2 < res["profesor_forward"] / res["alumno_extendida"] < 0.5  # a forward is about a third
