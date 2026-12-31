@@ -1,4 +1,5 @@
-"""Tests en CPU de unamuno-v3 (alberti-v4 alineado a TQ2_0 + QAT ternario Group-256; mHC opcional de v2).
+"""Tests en CPU de unamuno-v3 (alberti-v4 alineado a TQ2_0, entrenado en float; QAT ternario Group-256
+opcional, que usará la fase 2; mHC opcional de v2).
 
 Ejecutar desde la raíz del repositorio:  python -m pytest -q experimentos/unamuno-v3/tests
 """
@@ -335,7 +336,8 @@ def _meta_net(preset: str, **over) -> Gen27W7ForCausalLM:
 
 @pytest.mark.parametrize("preset", PRESETS)
 def test_tq2_alignment_audit(preset):
-    net = _meta_net(preset)
+    assert not _meta_net(preset).config.tq2_qat and not _meta_net(preset).tq2_targets()  # float by default
+    net = _meta_net(preset, tq2_qat=True)
     c = net.config
     assert (c.attn_dim, c.head_dim, c.num_kv_heads, c.moe_expert_dim, c.moe_shared_dim, c.moe_topk) == (512, 64, 2, 256, 512, 3)
     assert c.moe_experts == (32 if preset.endswith("e32") else 64) and c.tq2_qat
@@ -430,7 +432,7 @@ def test_tq2_tiny_training_across_ramp_and_resume(tmp_path):
     assert max(abs(a[2] - b[2]) for a, b in zip(log2, log[4:])) < 1e-5
 
 
-# (5) FLOPs of the planned runs
+# (5) FLOPs of the planned float runs (phase 1: no quantizer cost)
 def _plan() -> dict[str, int]:
     out = {}
     for line in (EXP_DIR / "vast" / "plan.env").read_text(encoding="utf-8").splitlines():
@@ -473,7 +475,7 @@ def _full_audit(preset: str, rows: int, micro: int, monkeypatch):
     import flops_audit_w7
 
     batch = 64
-    full = _meta_net(preset)  # exact parameter counts, optimizer and QAT FLOPs of the real model, no memory
+    full = _meta_net(preset)  # exact parameter counts and optimizer FLOPs of the real (float) model, no memory
     with torch.device("meta"):
         opt = NorMuonW7Optim(full, batch=batch, use_ademamix=True)
     # e32 and e64 differ only in the router, which the router fix adds exactly: one measurement for both
@@ -495,12 +497,7 @@ def test_full_run_flops_within_cap(preset, monkeypatch):
     print(json.dumps(res["parametros"]), json.dumps(res["breakdown"]))
     assert res["within_minigolfo_cap"] and res["flops_reported"] <= MINIGOLFO_CAP
     assert 0.8 <= res["margin_pct"] <= 1.3, res["margin_pct"]  # ~1 % margin, not more budget left unused
-    assert res["breakdown"]["tq2_qat"] > 0
-    assert min(res["tokens"] // 1000, 500_000) <= 500_000
-    if f"ROWS_PILOTO_{key}" in plan:
-        pil = _full_audit(preset, plan[f"ROWS_PILOTO_{key}"], plan["MICRO"], monkeypatch)
-        print("piloto", json.dumps({k: pil[k] for k in ("tokens", "steps", "flops_6nd_active", "flops_extended_causal", "flops_reported")}))
-        assert 0.045 < pil["flops_reported"] / MINIGOLFO_CAP < 0.055
+    assert res["breakdown"]["tq2_qat"] == 0  # the contest run is float: no quantizer cost
 
 
 def test_active_params_recounted():

@@ -25,8 +25,9 @@ unamuno-v2 (Ricardo Heredia Alessandrello, 2026): copied from Iznardo/parametro-
 (`mhc_streams`, ported from DAG00DAG33/parametro-golfo@1e94650, PR #190). With the default
 `mhc_streams=1` the computation is the original alberti-v4 one (checked bit for bit in tests/).
 
-unamuno-v3 (Ricardo Heredia Alessandrello, 2026): TQ2_0-aligned presets (`unamuno_v3_e32`, `unamuno_v3_e64`)
-and optional Group-256 ternary QAT (`tq2_qat`). When `tq2_qat` is on, every eligible matrix (rule of
+unamuno-v3 (Ricardo Heredia Alessandrello, 2026): TQ2_0-aligned presets (`unamuno_v3_e32`, `unamuno_v3_e64`),
+which train in float, and optional Group-256 ternary QAT (`tq2_qat`, off by default). When `tq2_qat` is on,
+every eligible matrix (rule of
 `classify_linear_for_group256`, RHerAle/ternary) gets a non-persistent offset buffer and the forward uses
 W + offset; `tq2_qat.py` refreshes the offsets once per step. Exported checkpoints already hold the
 ternary weights and set `tq2_qat = false`, so they are evaluated with the quantizer off.
@@ -1746,7 +1747,8 @@ def make_w7_config(name: str, morph_vocab_size: int = 21000, morph_nnz: int = 28
         )
     if name in ("unamuno_v3_e32", "unamuno_v3_e64"):
         # unamuno-v3: alberti_v4_b with every trunk matrix at in_features % 256 == 0 (TQ2_0):
-        # Q 384 -> 512 (GQA 8/2, hd 64, KV 128), experts 320 -> 256 (top-3), shared 576 -> 512, ternary QAT
+        # Q 384 -> 512 (GQA 8/2, hd 64, KV 128), experts 320 -> 256 (top-3), shared 576 -> 512.
+        # Float by default; `tq2_qat` is switched on by the caller (train_w7.py --tq2-start/--tq2-full)
         return Gen27W7Config(
             hidden_size=512,
             num_hidden_layers=18,
@@ -1761,6 +1763,5 @@ def make_w7_config(name: str, morph_vocab_size: int = 21000, morph_nnz: int = 28
             morph_vocab_size=morph_vocab_size,
             morph_nnz=morph_nnz,
             mhc_streams=mhc_streams,
-            tq2_qat=True,
         )
     raise ValueError(f"Unknown Wave 7 preset: {name!r}")

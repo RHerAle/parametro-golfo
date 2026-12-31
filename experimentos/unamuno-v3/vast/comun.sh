@@ -7,12 +7,12 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 PY="$W/venv/bin/python"
 TRAIN="$W/$EXP/train_w7.py"
 
-# filas_de <FULL|PILOTO> <e32|e64>: filas planificadas en plan.env
-filas_de() { local v="ROWS_$1_$(echo "$2" | tr a-z A-Z)"; echo "${!v:?no hay $v en plan.env}"; }
+# filas_full <e32|e64>: filas del run completo planificadas en plan.env
+filas_full() { local v="ROWS_FULL_$(echo "$1" | tr a-z A-Z)"; echo "${!v:?no hay $v en plan.env}"; }
 
 # entrenar <preset: e32|e64> <filas> <salida> <cortes> [flags extra...]   (PREFIJO="timeout 1800" opcional)
 # Receta de alberti-v4 (PR #193): AdEMAMix, EMA 0,0020, semilla 101, batch 64, 500.000 filas distintas.
-# El QAT ternario lo activa el preset; su calendario (--tq2-start 0.20 --tq2-full 0.25) va por fracción de pasos.
+# Entrena en float: el QAT ternario solo se activa pasando --tq2-start y --tq2-full como flags extra.
 entrenar() {
   local preset=$1 filas=$2 out=$3 cortes=$4; shift 4
   mkdir -p "$out"

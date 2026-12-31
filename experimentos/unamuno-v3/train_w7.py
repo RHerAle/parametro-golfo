@@ -17,10 +17,11 @@ Key Wave 7 features:
 - Exports self-contained HF checkpoints (`ck_010..ck_100` + optional `ck_100_raw`) with `modeling_w7.py`.
 
 unamuno-v2: adds `--mhc-streams` (default 1 = alberti-v4 unchanged; 4 = mHC of PR #190).
-unamuno-v3: presets `unamuno_v3_e32` / `unamuno_v3_e64` with Group-256 ternary QAT (`tq2_qat.py`):
-lam = 0 up to `--tq2-start` of the steps, linear ramp, lam = 1 from `--tq2-full` on. lam is a function of
-the step, so a resumed run follows the same schedule; the optimizer state is never reset. Checkpoints
-store (1 - lam) W + lam Q(W) (lam = 1: exact TQ2_0 weights), set `tq2_qat = false` and carry `tq2_audit.json`.
+unamuno-v3: presets `unamuno_v3_e32` / `unamuno_v3_e64` (TQ2_0-aligned widths), trained in float.
+Group-256 ternary QAT (`tq2_qat.py`) is off unless `--tq2-start` and `--tq2-full` are given: lam = 0 up to
+`--tq2-start` of the steps, linear ramp, lam = 1 from `--tq2-full` on. lam is a function of the step, so a
+resumed run follows the same schedule; the optimizer state is never reset. With QAT on, checkpoints store
+(1 - lam) W + lam Q(W) (lam = 1: exact TQ2_0 weights), set `tq2_qat = false` and carry `tq2_audit.json`.
 """
 from __future__ import annotations
 
@@ -351,8 +352,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--save-raw-ck100", action="store_true")
     ap.add_argument("--mhc-streams", type=int, default=1, help="1 = alberti-v4 residual; 4 = 4-stream mHC (PR #190)")
-    ap.add_argument("--tq2-start", type=float, default=0.20, help="ternary QAT: lam = 0 up to this fraction of the steps")
-    ap.add_argument("--tq2-full", type=float, default=0.25, help="ternary QAT: lam = 1 from this fraction of the steps on")
+    ap.add_argument("--tq2-start", type=float, default=None, help="ternary QAT (off unless given, with --tq2-full): lam = 0 up to this fraction of the steps")
+    ap.add_argument("--tq2-full", type=float, default=None, help="ternary QAT: lam = 1 from this fraction of the steps on")
     return ap
 
 
@@ -400,10 +401,13 @@ def run_training(args: argparse.Namespace) -> dict:
         morph_nnz=int(tok_tables["morph_nnz"]),
         mhc_streams=args.mhc_streams,
     )
+    tq2_on = args.tq2_start is not None or args.tq2_full is not None
+    if tq2_on:
+        assert args.tq2_start is not None and args.tq2_full is not None, "--tq2-start and --tq2-full go together"
+        assert 0.0 <= args.tq2_start <= args.tq2_full <= 1.0, (args.tq2_start, args.tq2_full)
+        cfg.tq2_qat = True
     net = Gen27W7ForCausalLM(cfg).to(device).train()
     net.load_tokenizer_tables(tok_tables)
-    tq2_on = cfg.tq2_qat
-    assert 0.0 <= args.tq2_start <= args.tq2_full <= 1.0, (args.tq2_start, args.tq2_full)
     tq2_sched = {"start": args.tq2_start, "full": args.tq2_full, "steps": steps} if tq2_on else None
 
     # Batch-scaled default LR for NorMuon
@@ -603,13 +607,14 @@ def run_training(args: argparse.Namespace) -> dict:
                     "grad": round(float(grad), 4),
                     "lr": round(lr, 7),
                     "drops": [round(ld, 3), round(ed, 3), round(rd, 3), round(rtd, 3)],
-                    "tq2_lam": round(lam, 5),
                     "sec": round(elapsed, 2),
                     "vram_gib": round(
                         (torch.cuda.max_memory_allocated() / (1 << 30)) if device.startswith("cuda") else 0.0,
                         2,
                     ),
                 }
+                if tq2_on:
+                    rec["tq2_lam"] = round(lam, 5)
                 lang_sum, lang_cnt = [0.0, 0.0, 0.0, 0.0], [0, 0, 0, 0]
                 line = json.dumps(rec)
                 print(line, file=stream)
