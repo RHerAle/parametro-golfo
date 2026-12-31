@@ -2,7 +2,40 @@
 
 unamuno-v2 junta dos trabajos ajenos de Parámetro golfo y los prepara para entrenarse en una sola RTX 5090 de 32 GB. La base es **alberti-v4**, de [@Iznardo](https://github.com/Iznardo) ([PR #193](https://github.com/cervanteslabs/parametro-golfo/pull/193), 0,9534 de BPB ponderado). A esa base le añadimos las **hiperconexiones con restricción de variedad (mHC) de 4 streams** que [@DAG00DAG33](https://github.com/DAG00DAG33) midió en [PR #190](https://github.com/cervanteslabs/parametro-golfo/pull/190): sobre su propio MoE-16 bajaron el BPB de 0,9916 a 0,9865 cambiando solo esa pieza.
 
-Aquí no hay resultados todavía. Esta carpeta contiene el código, los tests y los scripts para medir y entrenar, y la pregunta sigue abierta: ¿se mantiene la mejora de mHC sobre un modelo mucho más elaborado que el de #190?
+La pregunta era si la mejora de mHC se mantiene sobre un modelo mucho más elaborado que el de #190. **La respuesta es que no.** El run completo da **0,9530** de BPB ponderado, 0,4 mBPB por debajo de alberti-v4, y esa diferencia es bastante menor que el ruido entre semillas (1,8 mBPB de desviación típica en el baseline, [PR #210](https://github.com/cervanteslabs/parametro-golfo/pull/210)). mHC ni ayuda ni estorba de forma medible, y hace el entrenamiento un 22 % más lento.
+
+Esta carpeta contiene el código, los tests, los scripts para medir y entrenar y las cifras medidas.
+
+## Resultados
+
+Run completo con `--mhc-streams 4`, semilla 101, en una RTX 5090 de 32 GB: 11.636 pasos, 4,59 horas, sin reanudaciones. Evaluado con el examen oficial y `leaderboard/comun.py`. La columna de alberti-v4 sale de los JSON de su envío en #193.
+
+| Corte | ES | CA | GL | EU | Ponderado | alberti-v4 (#193) | Diferencia |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ck_010 | 1,0642 | 1,1869 | 1,2414 | 1,3578 | 1,1829 | 1,1823 | +0,6 mBPB |
+| ck_025 | 0,9575 | 1,0576 | 1,1153 | 1,2149 | 1,0606 | 1,0591 | +1,5 mBPB |
+| ck_050 | 0,9091 | 0,9955 | 1,0524 | 1,1426 | 1,0017 | 1,0019 | −0,1 mBPB |
+| ck_075 | 0,8844 | 0,9634 | 1,0207 | 1,1030 | 0,9712 | 0,9713 | −0,1 mBPB |
+| **ck_100** | **0,8701** | **0,9432** | **1,0017** | **1,0801** | **0,9530** | 0,9534 | −0,4 mBPB |
+
+Por idioma, en ck_100 la diferencia frente a alberti-v4 es de −0,2 (ES), −0,5 (CA), −2,9 (GL) y +1,7 mBPB (EU). Con una sola semilla por brazo no se puede decir que el gallego mejore ni que el euskera empeore.
+
+Tres cosas a tener en cuenta al leer la tabla:
+
+- **No es una ablación limpia.** El brazo de alberti-v4 es el run publicado en #193, hecho en una B200 con micro-lotes de 32. El nuestro usa micro-lotes de 8 en una 5090. El lote efectivo es 64 en los dos, pero cambian los redondeos y las máscaras de dropout. Además, [@Neorichi](https://github.com/Neorichi) reprodujo alberti-v4 con la misma semilla y obtuvo 0,9524 ([PR #212](https://github.com/cervanteslabs/parametro-golfo/pull/212)), 1,0 mBPB mejor que el original. Frente a esa reproducción quedamos 0,6 mBPB por encima.
+- **Coincide con lo que vio Neorichi.** En #212 portó el mismo mHC a alberti-v4 por su cuenta y lo paró en ck_025 con 1,1819 / 1,0611, frente a 1,1821 / 1,0586 de su alberti-v4. Nosotros medimos 1,1829 / 1,0606 en esos cortes y hemos seguido hasta el final: la desventaja de ck_025 desaparece en la segunda mitad, pero no se convierte en ventaja.
+- **Por qué creemos que no ayuda aquí.** En #190 mHC sustituía a unos saltos U-Net y a una mezcla `x0` sobre un MoE de 16 expertos. alberti-v4 ya tiene muchos caminos alternativos para mover información entre capas (ReadoutSkip, backout, PLE en todas las capas, inyección léxica, tres Engram), y los 4 streams compiten por un hueco que ya está ocupado. Es una hipótesis: no hemos hecho la ablación que la confirmaría.
+
+### Ablación corta
+
+Antes del run completo entrenamos los dos brazos con el 5 % del presupuesto (604 y 588 pasos, misma semilla, misma máquina, micro-lotes de 8). La comparación principal, fijada antes de ver las cifras, era la del checkpoint sin EMA:
+
+| | alberti-v4 | +mHC | Diferencia |
+|---|---:|---:|---:|
+| `ck_100_raw` (sin EMA) | 1,2877 | 1,2857 | −2,0 mBPB |
+| `ck_100` (con EMA) | 1,3627 | 1,3735 | +10,8 mBPB |
+
+Los dos checkpoints dan señales opuestas, y ninguna de las dos se parece a lo que salió en el run completo. En 600 pasos la EMA es casi la media de todo el entrenamiento, así que la segunda fila mide sobre todo quién arranca antes. Una ablación al 5 % no sirve para decidir un cambio de este tamaño; lanzamos el run completo sabiendo que la ventaja medida estaba en el límite del ruido.
 
 ## De dónde sale cada fichero
 
@@ -77,11 +110,17 @@ La ablación usa 604 y 588 pasos (38.656 y 37.632 filas, sin repetir ninguna), q
 
 ## Memoria y velocidad en una RTX 5090
 
-**No lo hemos medido**, porque el portátil donde se preparó no tiene GPU CUDA. `vast/medir.sh` mide la VRAM pico y los tok/s de los dos brazos con micro-lotes de 16, 8 y 4, y proyecta las horas del run completo.
+`vast/medir.sh` mide la VRAM pico y los tok/s de cada brazo en pasos reales de entrenamiento y proyecta las horas del run completo. En una RTX 5090 (sm_120, torch 2.14.1+cu130) dio esto:
 
-La parte fija se calcula a partir de los tamaños de los tensores: 12,8 GB entre pesos FP32, gradientes, EMA y los estados de NorMuon, AdamW y AdEMAMix, y es casi igual en los dos brazos. Las activaciones solo se pueden estimar. alberti-v4 marcó 65,4 GB en la B200 con `micro = 32`, lo que da unos 1,6 GB por fila. Según ese cálculo, `micro = 8` rondaría los 26 GB sin mHC. Con mHC, los 4 streams FP32 que se guardan en cada subcapa añadirían unos 0,5 GB por fila, hasta unos 30 GB. Eso cabe muy justo, así que si falla hay que usar `micro = 4`. El batch efectivo sigue siendo 64 con cualquier micro-lote. Cambian los redondeos y las máscaras de dropout, no la receta.
+| Brazo | Micro-lote | tok/s | VRAM pico | Run completo proyectado |
+|---|---:|---:|---:|---:|
+| alberti-v4 | 8 | 58.730 | 24,61 GiB | 3,62 h |
+| alberti-v4 | 4 | 40.000 | 18,68 GiB | 5,31 h |
+| +mHC | 8 | 46.061 | 28,32 GiB | 4,49 h |
 
-Las velocidades son una extrapolación aún más débil. alberti-v4 hizo 212.8k tok/s en la B200, y en #190 mHC sin kernel fusionado bajó la velocidad un 36 % (de 136.6k a 86.8k tok/s). Unamuno v1, un modelo distinto y más pequeño, hizo 96k tok/s en una RTX 5090. Hasta que `medir.sh` dé cifras, estas horas no sirven para presupuestar.
+El run completo con mHC tardó 4,59 h a 45.063 tok/s de media, con un pico de 28,32 GiB (30,41 GB). Cabe en los 32 GB con micro-lotes de 8, pero con poco margen. mHC cuesta un 22 % de velocidad y 3,7 GiB más de memoria que alberti-v4 en la misma tarjeta. No medimos micro-lotes de 16: extrapolando las dos medidas de alberti-v4 saldrían unos 36 GiB, que no caben.
+
+Como referencia, alberti-v4 hizo 212.8k tok/s en una B200 con micro-lotes de 32. El batch efectivo sigue siendo 64 con cualquier micro-lote. Cambian los redondeos y las máscaras de dropout, no la receta.
 
 ## Reproducir
 
@@ -105,9 +144,9 @@ bash pg/experimentos/unamuno-v2/vast/run_full.sh mhc # o alberti; MICRO_OVERRIDE
 
 La receta es la de alberti-v4 en #193: preset `alberti_v4_b`, `--ademamix`, `--ema-rate 0.0020`, semilla 101, batch 64 y las primeras 500.000 filas del shard 0 en orden. El examen se evalúa con `batch_size 2`, porque la evaluación FP32 de alberti-v4 materializa los pesos de los tres expertos de cada token (unos 4 GB en FP32 por cada 1.000 tokens, entre subida y bajada) y con lotes más grandes no cabe en 32 GB.
 
-## Riesgos
+## Riesgos que veíamos antes de entrenar, y qué pasó
 
-- **La señal a 5 %.** En #190 la ventaja de mHC era de −3,8 mBPB en `ck_010` solo −0,5 en `ck_025` y fue creciendo durante la segunda época hasta −5,1. Una ablación a 5 % del presupuesto puede no distinguir los brazos.
-- **La velocidad.** Sin un kernel fusionado, mHC puede alargar mucho el run por el ancho de banda de memoria, como ya ocurrió en #190.
-- **`F.grouped_mm` en sm_120.** `vast/check_gpu.py` compara el camino rápido (BF16, grouped_mm) con el camino FP32 por experto antes de gastar nada.
-- **Compilación.** `torch.compile` de todo el objetivo ahora también desenrolla 36 bucles de Sinkhorn. Si tarda demasiado, `--no-compile` sirve de alternativa.
+- **La señal a 5 %.** En #190 la ventaja de mHC era de −3,8 mBPB en `ck_010`, solo −0,5 en `ck_025`, y fue creciendo durante la segunda época hasta −5,1. Temíamos que una ablación al 5 % del presupuesto no distinguiera los brazos, y así fue (ver Resultados).
+- **La velocidad.** Sin un kernel fusionado, mHC alarga el run por el ancho de banda de memoria. En #190 costó un 36 % de velocidad, y aquí un 22 %.
+- **`F.grouped_mm` en sm_120.** `vast/check_gpu.py` compara el camino rápido (BF16, grouped_mm) con el camino FP32 por experto antes de gastar nada. En la 5090 coincidieron con un error relativo de 3 × 10⁻⁵ en los dos brazos.
+- **Compilación.** `torch.compile` de todo el objetivo también desenrolla 36 bucles de Sinkhorn. No dio problemas; `--no-compile` queda como alternativa.
